@@ -18,7 +18,20 @@ def init_db():
         CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, unit TEXT, min_qty REAL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, day TEXT, permit TEXT, kind TEXT, item_id INTEGER, warehouse_id INTEGER, qty REAL, batch TEXT, expiry TEXT, notes TEXT, user TEXT);
         ''')
-        if not c.execute('SELECT 1 FROM users').fetchone(): c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)',('admin',generate_password_hash(os.environ.get('ADMIN_PASSWORD','ChangeMe123!')),'admin'))
+        admin_password = os.environ.get('ADMIN_PASSWORD')
+admin = c.execute("SELECT id FROM users WHERE username='admin'").fetchone()
+
+if not admin:
+    password = admin_password or 'ChangeMe123!'
+    c.execute(
+        'INSERT INTO users(username,password,role) VALUES(?,?,?)',
+        ('admin', generate_password_hash(password), 'admin')
+    )
+elif admin_password:
+    c.execute(
+        "UPDATE users SET password=? WHERE username='admin'",
+        (generate_password_hash(admin_password),)
+    )
         if not c.execute('SELECT 1 FROM warehouses').fetchone(): c.execute('INSERT INTO warehouses(name) VALUES(?)',('المخزن الرئيسي',))
 init_db()
 
