@@ -1,12 +1,17 @@
 from flask import Flask, render_template, request, redirect, url_for, flash, session
 from werkzeug.security import generate_password_hash, check_password_hash
 import sqlite3, os
+from pathlib import Path
 from functools import wraps
 from datetime import date
+from io import BytesIO
+from openpyxl import load_workbook
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'change-this-secret-key')
 DB = os.environ.get('DATABASE_PATH', 'warehouse.db')
+_db_parent = Path(DB).expanduser().resolve().parent
+_db_parent.mkdir(parents=True, exist_ok=True)
 
 def conn():
     c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
@@ -18,20 +23,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, unit TEXT, min_qty REAL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, day TEXT, permit TEXT, kind TEXT, item_id INTEGER, warehouse_id INTEGER, qty REAL, batch TEXT, expiry TEXT, notes TEXT, user TEXT);
         ''')
-        admin_password = os.environ.get('ADMIN_PASSWORD')
-admin = c.execute("SELECT id FROM users WHERE username='admin'").fetchone()
-
-if not admin:
-    password = admin_password or 'ChangeMe123!'
-    c.execute(
-        'INSERT INTO users(username,password,role) VALUES(?,?,?)',
-        ('admin', generate_password_hash(password), 'admin')
-    )
-elif admin_password:
-    c.execute(
-        "UPDATE users SET password=? WHERE username='admin'",
-        (generate_password_hash(admin_password),)
-    )
+        if not c.execute('SELECT 1 FROM users').fetchone(): c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)',('admin',generate_password_hash(os.environ.get('ADMIN_PASSWORD','ChangeMe123!')),'admin'))
         if not c.execute('SELECT 1 FROM warehouses').fetchone(): c.execute('INSERT INTO warehouses(name) VALUES(?)',('المخزن الرئيسي',))
 init_db()
 
@@ -75,6 +67,42 @@ def add_item():
         flash('تم إضافة الصنف')
     except sqlite3.IntegrityError: flash('كود الصنف موجود بالفعل')
     return redirect(url_for('index'))
+@app.route('/items/import', methods=['POST'])
+@login_required
+@admin_required
+def import_items():
+    uploaded = request.files.get('file')
+    if not uploaded or not uploaded.filename.lower().endswith(('.xlsx', '.xlsm')):
+        flash('اختر ملف Excel بصيغة .xlsx')
+        return redirect(url_for('index'))
+    try:
+        wb = load_workbook(BytesIO(uploaded.read()), read_only=True, data_only=True)
+        ws = wb['الأصناف'] if 'الأصناف' in wb.sheetnames else wb.active
+        headers = [str(c or '').strip() for c in next(ws.iter_rows(min_row=1, max_row=1, values_only=True))]
+        required = ['كود الصنف', 'اسم الصنف', 'الوحدة الأساسية']
+        if not all(h in headers for h in required):
+            flash('تنسيق الملف غير صحيح: الأعمدة المطلوبة غير موجودة')
+            return redirect(url_for('index'))
+        indexes = {h: headers.index(h) for h in required}
+        inserted = skipped = 0
+        with conn() as c:
+            for row in ws.iter_rows(min_row=2, values_only=True):
+                code = str(row[indexes['كود الصنف']] or '').strip()
+                name = str(row[indexes['اسم الصنف']] or '').strip()
+                unit = str(row[indexes['الوحدة الأساسية']] or '').strip()
+                if not code or not name or not unit:
+                    continue
+                exists = c.execute('SELECT 1 FROM items WHERE code=? OR name=?', (code, name)).fetchone()
+                if exists:
+                    skipped += 1
+                    continue
+                c.execute('INSERT INTO items(code,name,unit,min_qty) VALUES(?,?,?,0)', (code, name, unit))
+                inserted += 1
+        flash(f'تم استيراد {inserted} صنف، وتم تخطي {skipped} صنف موجود مسبقًا')
+    except Exception as e:
+        flash('تعذر استيراد الملف. تأكد من سلامة ملف Excel: ' + str(e)[:180])
+    return redirect(url_for('index'))
+
 @app.route('/warehouses',methods=['POST'])
 @login_required
 @admin_required
