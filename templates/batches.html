@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% from '_m.html' import opts %}{% block body %}
 <h3>الشحنات</h3>
 {% if 'add' in perms %}<div class="card p-3 mb-3"><h5>إضافة شحنة جديدة (برصيد افتتاحي)</h5>
-<form method="post" class="row g-2">
+<form method="post" class="row g-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 <div class="col-md-4"><label>الصنف</label><select class="form-select" name="item_id" required>{{opts(items)}}</select></div>
 <div class="col-md-4"><label>العميل</label><select class="form-select" name="customer_id" id="cs" required><option value="">اختر العميل</option>{{opts(customers)}}<option value="new">+ عميل جديد (كود تلقائي)</option></select></div>
 <div class="col-md-4 newc d-none"><label>اسم العميل الجديد</label><input class="form-control" name="new_customer"></div>
@@ -18,4 +18,4 @@
 <script>document.getElementById('cs').addEventListener('change',function(){document.querySelectorAll('.newc').forEach(e=>e.classList.toggle('d-none',this.value!=='new'))});</script>{% endif %}
 <div class="card p-3"><input class="form-control mb-2" placeholder="بحث..." oninput="var t=this.value.toLowerCase();document.querySelectorAll('#bt tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(t)?'':'none')">
 <div class="table-responsive"><table class="table table-sm" id="bt"><thead><tr><th>كود الشحنة</th><th>الصنف</th><th>العميل</th><th>الإنتاج</th><th>الانتهاء</th><th>وارد</th><th>منصرف</th><th>الرصيد</th><th></th></tr></thead><tbody>
-{% for b in batches %}<tr><td>{{b.code}}</td><td>{{b.iname}}</td><td>{{b.cname}}</td><td>{{b.prod_date}}</td><td>{{b.expiry}}</td><td>{{'%g'|format(b.total_in)}}</td><td>{{'%g'|format(b.total_out)}}</td><td><b>{{'%g'|format(b.balance)}}</b></td><td>{% if 'edit' in perms %}<a href="/batches/{{b.id}}/edit">تعديل</a> <form class="d-inline" method="post" action="/batches/{{b.id}}/delete" onsubmit="return confirm('حذف الشحنة؟')"><button class="btn btn-link text-danger p-0">حذف</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="9">لا توجد شحنات</td></tr>{% endfor %}</tbody></table></div></div>{% endblock %}
+{% for b in batches %}<tr><td>{{b.code}}</td><td>{{b.iname}}</td><td>{{b.cname}}</td><td>{{b.prod_date}}</td><td>{{b.expiry}}</td><td>{{'%g'|format(b.total_in)}}</td><td>{{'%g'|format(b.total_out)}}</td><td><b>{{'%g'|format(b.balance)}}</b></td><td>{% if 'edit' in perms %}<a href="/batches/{{b.id}}/edit">تعديل</a> <form class="d-inline" method="post" action="/batches/{{b.id}}/delete" onsubmit="return confirm('حذف الشحنة؟')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-link text-danger p-0">حذف</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="9">لا توجد شحنات</td></tr>{% endfor %}</tbody></table></div></div>{% endblock %}

@@ -1,4 +1,4 @@
-{% extends 'base.html' %}{% from '_m.html' import batch_opts %}{% block body %}<h3>تعديل حركة #{{m.id}}</h3><div class="card p-3"><form method="post" class="row g-2">
+{% extends 'base.html' %}{% from '_m.html' import batch_opts %}{% block body %}<h3>تعديل حركة #{{m.id}}</h3><div class="card p-3"><form method="post" class="row g-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 <div class="col-md-3"><label>التاريخ</label><input class="form-control" type="date" name="day" value="{{m.day}}" required></div>
 <div class="col-md-3"><label>النوع</label><select class="form-select" name="kind"><option value="in" {{'selected' if m.kind=='in'}}>إضافة</option><option value="out" {{'selected' if m.kind=='out'}}>صرف</option></select></div>
 <div class="col-md-6"><label>الشحنة (العميل يتبع الشحنة)</label><select class="form-select" name="batch_id">{{batch_opts(batches,m.batch_id)}}</select></div>

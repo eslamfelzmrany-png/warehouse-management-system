@@ -1,7 +1,7 @@
 {% macro batch_opts(batches, sel=None, only_stock=False) %}{% for b in batches %}{% if not only_stock or b.balance>0 %}<option value="{{b.id}}" {{'selected' if sel==b.id}}>{{b.code}} | {{b.iname}} | {{b.cname}} | رصيد {{'%g'|format(b.balance)}}</option>{% endif %}{% endfor %}{% endmacro %}
 {% macro opts(rows, sel=None, label='name') %}{% for r in rows %}<option value="{{r.id}}" {{'selected' if sel|string==r.id|string}}>{{r.code}} - {{r.name}}</option>{% endfor %}{% endmacro %}
 {% macro mov_form(batches, warehouses, today, kind_fixed=None) %}
-<form method="post" action="/movements" class="row g-2">
+<form method="post" action="/movements" class="row g-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 <div class="col-6"><label>نوع الحركة</label><select class="form-select" name="kind"><option value="in">إضافة</option><option value="out">صرف</option></select></div>
 <div class="col-6"><label>التاريخ</label><input class="form-control" type="date" name="day" value="{{today}}" required></div>
 <div class="col-12"><label>كود الشحنة</label><select class="form-select" name="batch_id" required><option value="">اختر</option>{{batch_opts(batches)}}</select></div>

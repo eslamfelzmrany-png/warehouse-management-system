@@ -1,14 +1,40 @@
 from flask import Flask, render_template, request, redirect, url_for, flash, session, g, send_file, abort
 from werkzeug.security import generate_password_hash, check_password_hash
-import sqlite3, os, json, re
+import sqlite3, os, json, re, sys, secrets, hmac
+from urllib.parse import urlsplit
 from pathlib import Path
 from functools import wraps
 from datetime import date, datetime
 from io import BytesIO
 from openpyxl import load_workbook, Workbook
 
+KNOWN_DEFAULT_SECRETS = {'change-this-secret-key', 'changeme', 'secret', 'dev'}
+KNOWN_DEFAULT_ADMIN_PASSWORDS = {'ChangeMe123!', 'admin', 'admin123', 'password', '123456', '12345678'}
+
+
+def required_secret_key():
+    key = os.environ.get('SECRET_KEY', '')
+    if not key.strip():
+        raise RuntimeError('SECRET_KEY غير مضبوط. اضبط متغير البيئة SECRET_KEY بقيمة عشوائية طويلة (32 حرفًا على الأقل) ثم أعد التشغيل.')
+    if key in KNOWN_DEFAULT_SECRETS or len(key) < 16:
+        raise RuntimeError('SECRET_KEY ضعيف أو معروف. استخدم قيمة عشوائية طويلة (16 حرفًا على الأقل).')
+    return key
+
+
+def bad_admin_password(pw):
+    return (not pw) or pw in KNOWN_DEFAULT_ADMIN_PASSWORDS or pw.lower() in {p.lower() for p in KNOWN_DEFAULT_ADMIN_PASSWORDS} or len(pw) < 8
+
+
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', 'change-this-secret-key')
+app.secret_key = required_secret_key()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.environ.get('SESSION_COOKIE_SECURE', '1').lower() not in ('0', 'false', 'no'),
+    SESSION_COOKIE_NAME='wms_session',
+    PERMANENT_SESSION_LIFETIME=12 * 3600,
+    MAX_CONTENT_LENGTH=10 * 1024 * 1024,
+)
 DB = os.environ.get('DATABASE_PATH', 'warehouse.db')
 Path(DB).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
 
@@ -32,7 +58,7 @@ ROLE_PERMS = {
 
 
 def conn():
-    c = sqlite3.connect(DB)
+    c = sqlite3.connect(DB, timeout=60)
     c.row_factory = sqlite3.Row
     return c
 
@@ -54,53 +80,177 @@ def next_code(c, table, prefix, width, col='code'):
     return f'{prefix}{mx + 1:0{width}d}'
 
 
-def init_db():
-    """Additive, idempotent migrations only. Nothing is dropped or deleted."""
-    with conn() as c:
-        c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, password TEXT, role TEXT);
-        CREATE TABLE IF NOT EXISTS warehouses(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
-        CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, unit TEXT, min_qty REAL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, day TEXT, permit TEXT, kind TEXT, item_id INTEGER, warehouse_id INTEGER, qty REAL, batch TEXT, expiry TEXT, notes TEXT, user TEXT);
-        CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL, phone TEXT DEFAULT '', notes TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, item_id INTEGER NOT NULL, customer_id INTEGER NOT NULL, prod_date TEXT DEFAULT '', expiry TEXT DEFAULT '', notes TEXT DEFAULT '', created_by TEXT, created_at TEXT);
-        CREATE TABLE IF NOT EXISTS stocktakes(id INTEGER PRIMARY KEY, day TEXT, batch_id INTEGER NOT NULL, book_qty REAL, actual_qty REAL, diff REAL, notes TEXT DEFAULT '', user TEXT);
-        CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY, ts TEXT, user TEXT, action TEXT, entity TEXT, entity_id INTEGER, label TEXT, changes TEXT);
-        ''')
-        if 'perms' not in cols(c, 'users'):
-            c.execute('ALTER TABLE users ADD COLUMN perms TEXT')
-        if 'batch_id' not in cols(c, 'movements'):
-            c.execute('ALTER TABLE movements ADD COLUMN batch_id INTEGER')
-        c.execute('CREATE INDEX IF NOT EXISTS ix_mov_batch ON movements(batch_id)')
-        # legacy movements without a batch id are attached to a batch (rows are kept, never deleted)
-        legacy = c.execute('''SELECT m.id,m.item_id,m.batch,m.expiry,i.code icode FROM movements m JOIN items i ON i.id=m.item_id
-                              WHERE m.batch_id IS NULL ORDER BY m.id''').fetchall()
-        if legacy:
-            nm = 'عميل غير محدد (بيانات قديمة)'
-            cust = c.execute('SELECT id FROM customers WHERE name=?', (nm,)).fetchone()
-            cid = cust['id'] if cust else c.execute('INSERT INTO customers(code,name,notes) VALUES(?,?,?)',
-                                                    (next_code(c, 'customers', 'C', 4), nm, 'أُنشئ تلقائيًا للحركات السابقة')).lastrowid
-            for m in legacy:
-                base = (m['batch'] or '').strip() or f"OLD-{m['icode']}"
-                b = c.execute('SELECT id,item_id FROM batches WHERE code=?', (base,)).fetchone()
-                if b and b['item_id'] != m['item_id']:
-                    base = f"{base}-{m['icode']}"
-                    b = c.execute('SELECT id,item_id FROM batches WHERE code=?', (base,)).fetchone()
-                if not b:
+BAL = "COALESCE(SUM(CASE WHEN m.kind='in' THEN m.qty WHEN m.kind='out' THEN -m.qty ELSE 0 END),0)"
+
+
+class MigrationError(RuntimeError):
+    pass
+
+
+SCHEMA = [
+    'CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, password TEXT, role TEXT)',
+    'CREATE TABLE IF NOT EXISTS warehouses(id INTEGER PRIMARY KEY, name TEXT UNIQUE)',
+    'CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, unit TEXT, min_qty REAL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, day TEXT, permit TEXT, kind TEXT, item_id INTEGER, warehouse_id INTEGER, qty REAL, batch TEXT, expiry TEXT, notes TEXT, user TEXT)',
+    "CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL, phone TEXT DEFAULT '', notes TEXT DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, item_id INTEGER NOT NULL, customer_id INTEGER NOT NULL, prod_date TEXT DEFAULT '', expiry TEXT DEFAULT '', notes TEXT DEFAULT '', created_by TEXT, created_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS stocktakes(id INTEGER PRIMARY KEY, day TEXT, batch_id INTEGER NOT NULL, book_qty REAL, actual_qty REAL, diff REAL, notes TEXT DEFAULT '', user TEXT)",
+    'CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY, ts TEXT, user TEXT, action TEXT, entity TEXT, entity_id INTEGER, label TEXT, changes TEXT)',
+]
+LEGACY_CUSTOMER = 'عميل غير محدد (بيانات قديمة)'
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and v == v and v not in (float('inf'), float('-inf'))
+
+
+def find_orphans(c):
+    """Movements with no valid batch. Returns (linkable, problems)."""
+    rows = c.execute('''SELECT m.*, i.code icode FROM movements m LEFT JOIN items i ON i.id=m.item_id
+                        WHERE m.batch_id IS NULL OR m.batch_id NOT IN (SELECT id FROM batches) ORDER BY m.id''').fetchall()
+    ok, bad = [], []
+    for m in rows:
+        why = []
+        if m['icode'] is None:
+            why.append('الصنف غير موجود')
+        if m['kind'] not in ('in', 'out'):
+            why.append(f"نوع الحركة غير معروف ({m['kind']!r})")
+        if not _is_num(m['qty']) or m['qty'] < 0:
+            why.append(f"كمية غير صالحة ({m['qty']!r})")
+        if why:
+            bad.append({'movement_id': m['id'], 'day': m['day'], 'permit': m['permit'], 'kind': m['kind'], 'item_id': m['item_id'],
+                        'qty': m['qty'], 'batch': m['batch'], 'expiry': m['expiry'], 'batch_id': m['batch_id'], 'reasons': why})
+        else:
+            ok.append(m)
+    return ok, bad
+
+
+def report_path():
+    return str(Path(DB).expanduser().resolve()) + '.migration-report.json'
+
+
+def migrate_orphans(c):
+    """Attach orphan movements to batches, grouped by (item, batch code, expiry) so different expiry dates stay separate.
+    Never deletes or alters qty/kind. If any orphan cannot be linked safely, nothing is changed and MigrationError is raised."""
+    ok, bad = find_orphans(c)
+    if not ok and not bad:
+        return 0
+    if bad:
+        rep = {'time': now(), 'database': DB, 'status': 'aborted', 'unlinkable_movements': bad,
+               'orphan_total': len(ok) + len(bad),
+               'action_required': 'لم يتم تغيير أي بيانات. صحّح الحركات المذكورة يدويًا (أو استعد من نسخة احتياطية) ثم أعد التشغيل.'}
+        try:
+            Path(report_path()).write_text(json.dumps(rep, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+            where = report_path()
+        except OSError:
+            where = '(تعذر كتابة ملف التقرير)'
+        ids = [b['movement_id'] for b in bad][:20]
+        raise MigrationError(f'توقف الترحيل: {len(bad)} حركة قديمة يتيمة لا يمكن ربطها بأمان بشحنة (معرفات: {ids}). '
+                             f'لم يتم تغيير أي بيانات. التقرير: {where}')
+    before = c.execute(f'SELECT {BAL} b FROM movements m').fetchone()['b']
+    expiries = {}
+    for m in ok:
+        base = (m['batch'] or '').strip() or f"OLD-{m['icode']}"
+        expiries.setdefault((m['item_id'], base), set()).add((m['expiry'] or '').strip())
+    cid = None
+    cache = {}
+    for m in ok:
+        base = (m['batch'] or '').strip() or f"OLD-{m['icode']}"
+        exp = (m['expiry'] or '').strip()
+        key = (m['item_id'], base, exp)
+        if key not in cache:
+            code = base if len(expiries[(m['item_id'], base)]) == 1 else f"{base}-{exp or 'NOEXP'}"
+            cands = [code, f"{code}-{m['icode']}"] + [f"{code}-{m['icode']}-{n}" for n in range(2, 1000)]
+            bid = None
+            for cand in cands:
+                row = c.execute('SELECT id,item_id,expiry FROM batches WHERE code=?', (cand,)).fetchone()
+                if row is None:
+                    if cid is None:
+                        r = c.execute('SELECT id FROM customers WHERE name=?', (LEGACY_CUSTOMER,)).fetchone()
+                        cid = r['id'] if r else c.execute('INSERT INTO customers(code,name,notes) VALUES(?,?,?)',
+                                                          (next_code(c, 'customers', 'C', 4), LEGACY_CUSTOMER, 'أُنشئ تلقائيًا للحركات السابقة')).lastrowid
                     bid = c.execute('INSERT INTO batches(code,item_id,customer_id,expiry,notes,created_by,created_at) VALUES(?,?,?,?,?,?,?)',
-                                    (base, m['item_id'], cid, m['expiry'] or '', 'مرحّلة من بيانات قديمة', 'migration', now())).lastrowid
-                else:
-                    bid = b['id']
-                c.execute('UPDATE movements SET batch_id=? WHERE id=?', (bid, m['id']))
-        if not c.execute('SELECT 1 FROM users').fetchone():
-            c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', ('admin', generate_password_hash(os.environ.get('ADMIN_PASSWORD', 'ChangeMe123!')), 'admin'))
-        if not c.execute('SELECT 1 FROM warehouses').fetchone():
-            c.execute('INSERT INTO warehouses(name) VALUES(?)', ('المخزن الرئيسي',))
+                                    (cand, m['item_id'], cid, exp, 'مرحّلة من بيانات قديمة', 'migration', now())).lastrowid
+                    break
+                if row['item_id'] == m['item_id'] and (row['expiry'] or '') == exp:
+                    bid = row['id']
+                    break
+            if bid is None:
+                raise MigrationError(f'توقف الترحيل: تعذر اختيار كود شحنة للحركة {m["id"]}. لم يتم تغيير أي بيانات.')
+            cache[key] = bid
+        c.execute('UPDATE movements SET batch_id=? WHERE id=?', (cache[key], m['id']))
+    left = len(find_orphans(c)[0]) + len(find_orphans(c)[1])
+    after = c.execute(f'SELECT {BAL} b FROM movements m JOIN batches b ON b.id=m.batch_id').fetchone()['b']
+    if left or abs(after - before) > 1e-9:
+        raise MigrationError(f'توقف الترحيل: فشل التحقق من الأرصدة بعد الربط (قبل={before}, بعد={after}, يتيمة={left}). لم يتم تغيير أي بيانات.')
+    c.execute('INSERT INTO audit_log(ts,user,action,entity,entity_id,label,changes) VALUES(?,?,?,?,?,?,?)',
+              (now(), 'migration', 'update', 'movement', None, f'ربط {len(ok)} حركة قديمة بشحنات', json.dumps({'movements': len(ok), 'batches': len(set(cache.values())), 'balance': before})))
+    return len(ok)
 
 
-init_db()
+def init_db():
+    """Idempotent, race-safe migrations. One IMMEDIATE transaction: concurrent workers wait for the lock,
+    then re-check state inside it. Nothing is dropped or deleted; on error everything is rolled back."""
+    c = sqlite3.connect(DB, timeout=60, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            for stmt in SCHEMA:
+                c.execute(stmt)
+            if 'perms' not in cols(c, 'users'):
+                c.execute('ALTER TABLE users ADD COLUMN perms TEXT')
+            if 'batch_id' not in cols(c, 'movements'):
+                c.execute('ALTER TABLE movements ADD COLUMN batch_id INTEGER')
+            c.execute('CREATE INDEX IF NOT EXISTS ix_mov_batch ON movements(batch_id)')
+            migrate_orphans(c)
+            admin_pw = os.environ.get('ADMIN_PASSWORD', '')
+            if not c.execute('SELECT 1 FROM users').fetchone():
+                if bad_admin_password(admin_pw):
+                    raise RuntimeError('ADMIN_PASSWORD مفقود أو ضعيف أو هو الافتراضي المعروف. اضبطه بقيمة قوية (8 أحرف على الأقل) لإنشاء المدير الأول.')
+                c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', ('admin', generate_password_hash(admin_pw), 'admin'))
+            else:
+                for u in c.execute('SELECT id,username,password FROM users').fetchall():
+                    if any(check_password_hash(u['password'], d) for d in ('ChangeMe123!',)):
+                        if bad_admin_password(admin_pw):
+                            raise RuntimeError(f"المستخدم {u['username']} ما زال يستخدم كلمة المرور الافتراضية المعروفة. اضبط ADMIN_PASSWORD بقيمة قوية جديدة لتدويرها عند التشغيل.")
+                        c.execute('UPDATE users SET password=? WHERE id=?', (generate_password_hash(admin_pw), u['id']))
+            if not c.execute('SELECT 1 FROM warehouses').fetchone():
+                c.execute('INSERT INTO warehouses(name) VALUES(?)', ('المخزن الرئيسي',))
+            c.execute('COMMIT')
+        except BaseException:
+            c.execute('ROLLBACK')
+            raise
+    finally:
+        c.close()
+
+
+try:
+    init_db()
+except (MigrationError, RuntimeError) as _e:
+    print(f'FATAL: {_e}', file=sys.stderr, flush=True)
+    raise
 
 
 # ---------------------------------------------------------------- auth
+def csrf_token():
+    if '_csrf' not in session:
+        session['_csrf'] = secrets.token_urlsafe(32)
+    return session['_csrf']
+
+
+app.add_template_global(csrf_token, 'csrf_token')
+
+
+@app.before_request
+def csrf_protect():
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        sent = request.form.get('csrf_token') or request.headers.get('X-CSRF-Token') or ''
+        want = session.get('_csrf', '')
+        if not want or not hmac.compare_digest(str(sent), want):
+            abort(400, 'رمز الحماية (CSRF) غير صالح أو منتهي. أعد تحميل الصفحة وحاول مجددًا.')
+
+
 @app.before_request
 def load_user():
     g.user = None
@@ -158,7 +308,6 @@ def num(v, name='القيمة'):
     return x
 
 
-BAL = "COALESCE(SUM(CASE WHEN m.kind='in' THEN m.qty WHEN m.kind='out' THEN -m.qty ELSE 0 END),0)"
 
 
 def batch_balance(c, bid):
@@ -175,24 +324,92 @@ def assert_nonneg(c, bids):
             raise ValueError(f'العملية تجعل رصيد الشحنة {code} سالبًا ({b:g}). مرفوضة')
 
 
+def safe_local_url(target):
+    """Return target only if it is a same-host path; otherwise None (prevents open redirect)."""
+    if not target or '\\' in target:
+        return None
+    p = urlsplit(target)
+    if p.scheme not in ('', 'http', 'https') or (p.netloc and p.netloc != request.host):
+        return None
+    if not p.path.startswith('/') or p.path.startswith('//'):
+        return None
+    return p.path + ('?' + p.query if p.query else '')
+
+
 def back(default='index'):
-    return redirect(request.referrer or url_for(default))
+    return redirect(safe_local_url(request.referrer) or url_for(default))
+
+
+def is_date(v):
+    try:
+        date.fromisoformat(v)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def get_int(f, key, label, required=True):
+    v = (f.get(key) or '').strip()
+    if not v:
+        if required:
+            raise ValueError(f'{label} مطلوب')
+        return None
+    try:
+        return int(v)
+    except ValueError:
+        raise ValueError(f'{label} غير صالح')
+
+
+def get_row(c, table, rid, label):
+    r = c.execute(f'SELECT * FROM {table} WHERE id=?', (rid,)).fetchone() if rid is not None else None
+    if r is None:
+        raise ValueError(f'{label} غير موجود')
+    return r
+
+
+def get_warehouse(c, f):
+    wid = get_int(f, 'warehouse_id', 'المخزن', required=False)
+    if wid is None:
+        r = c.execute('SELECT id FROM warehouses ORDER BY id LIMIT 1').fetchone()
+        if r is None:
+            raise ValueError('لا يوجد مخزن')
+        return r['id']
+    return get_row(c, 'warehouses', wid, 'المخزن')['id']
+
+
+def get_day(f, key='day', required=False):
+    d = (f.get(key) or '').strip()
+    if not d:
+        if required:
+            raise ValueError('التاريخ مطلوب')
+        return date.today().isoformat()
+    if not is_date(d):
+        raise ValueError('تاريخ غير صالح (الصيغة YYYY-MM-DD)')
+    return d
+
+
+def safe_cell(v):
+    """Neutralize spreadsheet formula injection in exported text cells."""
+    if isinstance(v, str) and v and (v[0] in ('=', '+', '-', '@', '\t', '\r', '\n') or v.lstrip()[:1] in ('=', '+', '-', '@')):
+        return "'" + v
+    return v
 
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
         with conn() as c:
-            u = c.execute('SELECT * FROM users WHERE username=?', (request.form['username'],)).fetchone()
-        if u and check_password_hash(u['password'], request.form['password']):
+            u = c.execute('SELECT * FROM users WHERE username=?', (request.form.get('username', ''),)).fetchone()
+        if u and check_password_hash(u['password'], request.form.get('password', '')):
             session.clear()
             session['user'] = u['username']
+            session.permanent = True
             return redirect(url_for('index'))
         flash('اسم المستخدم أو كلمة المرور غير صحيحة')
     return render_template('login.html')
 
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
     session.clear()
     return redirect(url_for('login'))
@@ -239,6 +456,9 @@ def index():
 
 # ---------------------------------------------------------------- shipments (batches)
 def check_dates(p, e):
+    for v in (p, e):
+        if v and not is_date(v):
+            raise ValueError('تاريخ غير صالح (الصيغة YYYY-MM-DD)')
     if p and e and e < p:
         raise ValueError('تاريخ الانتهاء قبل تاريخ الإنتاج')
 
@@ -255,7 +475,7 @@ def batches():
                 with c:
                     f = request.form
                     code = f.get('code', '').strip()
-                    item_id = int(f['item_id'])
+                    item_id = get_row(c, 'items', get_int(f, 'item_id', 'الصنف'), 'الصنف')['id']
                     prod, exp = f.get('prod_date', '').strip(), f.get('expiry', '').strip()
                     qty = num(f.get('qty'), 'الكمية')
                     if qty <= 0:
@@ -265,10 +485,11 @@ def batches():
                     if not f.get('permit', '').strip():
                         raise ValueError('رقم إذن السستم مطلوب')
                     check_dates(prod, exp)
+                    day = get_day(f)
                     if f.get('customer_id') == 'new':
                         cust = create_customer(c, f.get('new_customer', ''), f.get('new_phone', ''))
                     elif f.get('customer_id'):
-                        cust = int(f['customer_id'])
+                        cust = get_row(c, 'customers', get_int(f, 'customer_id', 'العميل'), 'العميل')['id']
                     else:
                         raise ValueError('اختر العميل أو أنشئ عميلًا جديدًا')
                     if not code:
@@ -279,12 +500,12 @@ def batches():
                     bid = c.execute('INSERT INTO batches(code,item_id,customer_id,prod_date,expiry,notes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
                                     (code, item_id, cust, prod, exp, notes, session['user'], now())).lastrowid
                     audit(c, 'create', 'batch', bid, code, dict(item_id=item_id, customer_id=cust, prod_date=prod, expiry=exp))
-                    wh = int(f.get('warehouse_id') or c.execute('SELECT id FROM warehouses LIMIT 1').fetchone()['id'])
+                    wh = get_warehouse(c, f)
                     mid = c.execute('INSERT INTO movements(day,permit,kind,item_id,warehouse_id,qty,batch,expiry,notes,user,batch_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                                    (f.get('day') or date.today().isoformat(), f['permit'].strip(), 'in', item_id, wh, qty, code, exp, 'رصيد افتتاحي للشحنة', session['user'], bid)).lastrowid
+                                    (day, f['permit'].strip(), 'in', item_id, wh, qty, code, exp, 'رصيد افتتاحي للشحنة', session['user'], bid)).lastrowid
                     audit(c, 'create', 'movement', mid, f'إضافة {qty:g} للشحنة {code}', {'qty': qty, 'permit': f['permit']})
                 flash(f'تم إنشاء الشحنة {code} وتسجيل رصيدها')
-            except (ValueError, KeyError) as e:
+            except (ValueError, KeyError, sqlite3.IntegrityError) as e:
                 flash(f'تعذر الحفظ: {e}')
             return redirect(url_for('batches'))
         d = lists(c)
@@ -300,10 +521,13 @@ def batch_edit(bid):
             try:
                 with c:
                     f = request.form
-                    new = dict(code=f['code'].strip(), item_id=int(f['item_id']), customer_id=int(f['customer_id']),
-                               prod_date=f['prod_date'].strip(), expiry=f['expiry'].strip(), notes=f.get('notes', '').strip())
+                    new = dict(code=f.get('code', '').strip(), item_id=get_row(c, 'items', get_int(f, 'item_id', 'الصنف'), 'الصنف')['id'],
+                               customer_id=get_row(c, 'customers', get_int(f, 'customer_id', 'العميل'), 'العميل')['id'],
+                               prod_date=f.get('prod_date', '').strip(), expiry=f.get('expiry', '').strip(), notes=f.get('notes', '').strip())
                     if not new['code']:
                         raise ValueError('كود الشحنة مطلوب')
+                    if not new['prod_date'] or not new['expiry']:
+                        raise ValueError('تاريخ الإنتاج والانتهاء مطلوبان')
                     check_dates(new['prod_date'], new['expiry'])
                     if c.execute('SELECT 1 FROM batches WHERE code=? AND id<>?', (new['code'], bid)).fetchone():
                         raise ValueError('كود الشحنة موجود بالفعل')
@@ -315,7 +539,7 @@ def batch_edit(bid):
                         audit(c, 'update', 'batch', bid, new['code'], ch)
                 flash('تم تعديل الشحنة وإعادة احتساب الأرصدة')
                 return redirect(url_for('batches'))
-            except (ValueError, KeyError) as e:
+            except (ValueError, KeyError, sqlite3.IntegrityError) as e:
                 flash(f'تعذر الحفظ: {e}')
         d = lists(c)
     return render_template('batch_edit.html', b=b, **d)
@@ -373,13 +597,14 @@ def movements():
                     raise ValueError('الكمية يجب أن تكون أكبر من صفر')
                 if not f.get('batch_id'):
                     raise ValueError('كود الشحنة مطلوب')
-                bid = int(f['batch_id'])
-                b = c.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
+                bid = get_int(f, 'batch_id', 'الشحنة')
+                b = get_row(c, 'batches', bid, 'الشحنة')
                 if not f.get('permit', '').strip():
                     raise ValueError('رقم إذن السستم مطلوب')
-                wh = int(f.get('warehouse_id') or c.execute('SELECT id FROM warehouses LIMIT 1').fetchone()['id'])
+                wh = get_warehouse(c, f)
+                day = get_day(f)
                 mid = c.execute('INSERT INTO movements(day,permit,kind,item_id,warehouse_id,qty,batch,expiry,notes,user,batch_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                                (f.get('day') or date.today().isoformat(), f['permit'].strip(), kind, b['item_id'], wh, qty, b['code'], b['expiry'], f.get('notes', ''), session['user'], bid)).lastrowid
+                                (day, f['permit'].strip(), kind, b['item_id'], wh, qty, b['code'], b['expiry'], f.get('notes', ''), session['user'], bid)).lastrowid
                 assert_nonneg(c, [bid])
                 audit(c, 'create', 'movement', mid, f"{'إضافة' if kind == 'in' else 'صرف'} {qty:g} شحنة {b['code']}", {'permit': f['permit'], 'qty': qty})
             flash('تم تسجيل الحركة')
@@ -405,12 +630,14 @@ def movement_edit(mid):
             try:
                 with c:
                     f = request.form
-                    qty = num(f['qty'], 'الكمية')
-                    if qty <= 0 or f['kind'] not in ('in', 'out'):
+                    qty = num(f.get('qty'), 'الكمية')
+                    if qty <= 0 or f.get('kind') not in ('in', 'out'):
                         raise ValueError('كمية أو نوع غير صالح')
-                    bid = int(f['batch_id'])
-                    b = c.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
-                    new = dict(day=f['day'], permit=f['permit'].strip(), kind=f['kind'], qty=qty, batch_id=bid, notes=f.get('notes', ''))
+                    bid = get_int(f, 'batch_id', 'الشحنة')
+                    b = get_row(c, 'batches', bid, 'الشحنة')
+                    if not f.get('permit', '').strip():
+                        raise ValueError('رقم إذن السستم مطلوب')
+                    new = dict(day=get_day(f, required=True), permit=f['permit'].strip(), kind=f['kind'], qty=qty, batch_id=bid, notes=f.get('notes', ''))
                     ch = diff(m, new)
                     if ch:
                         c.execute('UPDATE movements SET day=?,permit=?,kind=?,qty=?,batch_id=?,notes=?,item_id=?,batch=?,expiry=? WHERE id=?',
@@ -419,7 +646,7 @@ def movement_edit(mid):
                         audit(c, 'update', 'movement', mid, f'حركة #{mid}', ch)
                 flash('تم تعديل الحركة وإعادة احتساب الأرصدة')
                 return redirect(url_for('movements'))
-            except (ValueError, KeyError) as e:
+            except (ValueError, KeyError, sqlite3.IntegrityError) as e:
                 flash(f'تعذر الحفظ: {e}')
         d = lists(c)
     return render_template('movement_edit.html', m=m, **d)
@@ -467,7 +694,7 @@ def customer_edit(cid):
     with conn() as c:
         r = c.execute('SELECT * FROM customers WHERE id=?', (cid,)).fetchone() or abort(404)
         if request.method == 'POST':
-            new = dict(name=request.form['name'].strip(), phone=request.form.get('phone', '').strip(), notes=request.form.get('notes', '').strip())
+            new = dict(name=request.form.get('name', '').strip(), phone=request.form.get('phone', '').strip(), notes=request.form.get('notes', '').strip())
             if not new['name']:
                 flash('اسم العميل مطلوب')
             else:
@@ -508,7 +735,7 @@ def items():
             try:
                 with c:
                     f = request.form
-                    code, name, unit = f['code'].strip(), f['name'].strip(), f['unit'].strip()
+                    code, name, unit = f.get('code', '').strip(), f.get('name', '').strip(), f.get('unit', '').strip()
                     if not (code and name and unit):
                         raise ValueError('الكود والاسم والوحدة مطلوبة')
                     iid = c.execute('INSERT INTO items(code,name,unit,min_qty) VALUES(?,?,?,?)', (code, name, unit, num(f.get('min_qty') or 0))).lastrowid
@@ -534,7 +761,7 @@ def item_edit(iid):
             try:
                 with c:
                     f = request.form
-                    new = dict(code=f['code'].strip(), name=f['name'].strip(), unit=f['unit'].strip(), min_qty=num(f.get('min_qty') or 0))
+                    new = dict(code=f.get('code', '').strip(), name=f.get('name', '').strip(), unit=f.get('unit', '').strip(), min_qty=num(f.get('min_qty') or 0))
                     if not (new['code'] and new['name'] and new['unit']):
                         raise ValueError('بيانات ناقصة')
                     ch = diff(r, new)
@@ -643,10 +870,14 @@ def import_items():
 @app.route('/warehouses', methods=['POST'])
 @need('edit')
 def add_warehouse():
+    name = request.form.get('name', '').strip()
+    if not name:
+        flash('اسم المخزن مطلوب')
+        return back()
     try:
         with conn() as c, c:
-            wid = c.execute('INSERT INTO warehouses(name) VALUES(?)', (request.form['name'].strip(),)).lastrowid
-            audit(c, 'create', 'warehouse', wid, request.form['name'], {})
+            wid = c.execute('INSERT INTO warehouses(name) VALUES(?)', (name,)).lastrowid
+            audit(c, 'create', 'warehouse', wid, name, {})
         flash('تم إضافة المخزن')
     except sqlite3.IntegrityError:
         flash('اسم المخزن موجود بالفعل')
@@ -664,14 +895,14 @@ def stocktake():
                 return redirect(url_for('stocktake'))
             try:
                 with c:
-                    bid = int(request.form['batch_id'])
-                    c.execute('SELECT 1 FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
-                    actual = num(request.form['actual_qty'], 'الرصيد الفعلي')
+                    bid = get_row(c, 'batches', get_int(request.form, 'batch_id', 'الشحنة'), 'الشحنة')['id']
+                    day = get_day(request.form)
+                    actual = num(request.form.get('actual_qty'), 'الرصيد الفعلي')
                     if actual < 0:
                         raise ValueError('الرصيد الفعلي لا يكون سالبًا')
                     book = batch_balance(c, bid)
                     sid = c.execute('INSERT INTO stocktakes(day,batch_id,book_qty,actual_qty,diff,notes,user) VALUES(?,?,?,?,?,?,?)',
-                                    (request.form.get('day') or date.today().isoformat(), bid, book, actual, actual - book, request.form.get('notes', ''), session['user'])).lastrowid
+                                    (day, bid, book, actual, actual - book, request.form.get('notes', ''), session['user'])).lastrowid
                     audit(c, 'create', 'stocktake', sid, f'جرد شحنة #{bid}', dict(book=book, actual=actual))
                 flash('تم تسجيل الجرد (لا يعدل الرصيد الدفتري تلقائيًا؛ التسوية بحركة رسمية)')
             except (ValueError, KeyError) as e:
@@ -720,11 +951,14 @@ def users():
             try:
                 with c:
                     f = request.form
-                    role = f['role']
+                    role = f.get('role', '')
                     if role not in ROLES:
                         raise ValueError('دور غير صالح')
-                    uid = c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', (f['username'].strip(), generate_password_hash(f['password']), role)).lastrowid
-                    audit(c, 'create', 'user', uid, f['username'], {'role': role})
+                    uname = f.get('username', '').strip()
+                    if not uname or not f.get('password'):
+                        raise ValueError('اسم المستخدم وكلمة المرور مطلوبان')
+                    uid = c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', (uname, generate_password_hash(f['password']), role)).lastrowid
+                    audit(c, 'create', 'user', uid, uname, {'role': role})
                 flash('تم إنشاء المستخدم')
             except sqlite3.IntegrityError:
                 flash('اسم المستخدم مستخدم بالفعل')
@@ -741,7 +975,7 @@ def user_update(uid):
     with conn() as c, c:
         u = c.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone() or abort(404)
         f = request.form
-        role = f['role'] if f['role'] in ROLES else u['role']
+        role = f.get('role') if f.get('role') in ROLES else u['role']
         if u['username'] == session['user'] and role != 'admin':
             flash('لا يمكنك إزالة صلاحية المدير عن نفسك')
             return redirect(url_for('users'))
@@ -841,9 +1075,9 @@ def reports(name=None):
         ws = wb.active
         ws.title = REPORTS[name][:30]
         ws.sheet_view.rightToLeft = True
-        ws.append(head)
+        ws.append([safe_cell(h) for h in head])
         for r in rows:
-            ws.append(list(r))
+            ws.append([safe_cell(x) for x in r])
         buf = BytesIO()
         wb.save(buf)
         buf.seek(0)

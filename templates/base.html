@@ -3,5 +3,5 @@
 {% if me %}<div class="d-flex flex-wrap gap-3 align-items-center">
 <a class="text-white" href="/batches">الشحنات</a><a class="text-white" href="/movements">الحركات</a><a class="text-white" href="/customers">العملاء</a><a class="text-white" href="/items">الأصناف</a><a class="text-white" href="/stocktake">الجرد</a>
 {% if 'reports' in perms %}<a class="text-white" href="/reports">التقارير</a>{% endif %}{% if 'audit' in perms %}<a class="text-white" href="/audit">التدقيق</a>{% endif %}{% if 'users' in perms %}<a class="text-white" href="/users">المستخدمون</a>{% endif %}
-<span class="text-white-50">{{me.username}} | <a class="text-white" href="/logout">خروج</a></span></div>{% endif %}</div></nav>
+<span class="text-white-50">{{me.username}} | <form class="d-inline" method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-link text-white p-0">خروج</button></form></span></div>{% endif %}</div></nav>
 <main class="container py-4">{% with msgs=get_flashed_messages() %}{% for m in msgs %}<div class="alert alert-info d-print-none">{{m}}</div>{% endfor %}{% endwith %}{% block body %}{% endblock %}</main></body></html>
