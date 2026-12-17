@@ -1,0 +1,8 @@
+{% extends 'base.html' %}{% from '_m.html' import mov_form %}{% block body %}
+<h3 class="mb-3">لوحة التحكم</h3>
+<div class="row g-3 mb-3">{% for l,v in [('الأصناف',stats.items),('العملاء',stats.customers),('الشحنات',stats.batches),('إجمالي الرصيد','%g'|format(stats.total))] %}<div class="col-6 col-md-3"><div class="card p-3 text-center"><div class="text-muted">{{l}}</div><div class="fs-4">{{v}}</div></div></div>{% endfor %}</div>
+<div class="row g-3">
+{% if 'add' in perms or 'issue' in perms %}<div class="col-lg-6"><div class="card p-3"><h5>تسجيل حركة (حسب كود الشحنة)</h5>{{ mov_form(batches, warehouses, today) }}</div></div>{% endif %}
+<div class="col-lg-6"><div class="card p-3"><h5>آخر الحركات</h5><div class="table-responsive"><table class="table table-sm"><thead><tr><th>التاريخ</th><th>الإذن</th><th>النوع</th><th>الشحنة</th><th>الصنف</th><th>الكمية</th><th>المستخدم</th></tr></thead><tbody>{% for m in moves %}<tr><td>{{m.day}}</td><td>{{m.permit}}</td><td>{{'إضافة' if m.kind=='in' else 'صرف'}}</td><td>{{m.bcode}}</td><td>{{m.item}}</td><td>{{'%g'|format(m.qty)}}</td><td>{{m.user}}</td></tr>{% else %}<tr><td colspan="7">لا توجد حركات</td></tr>{% endfor %}</tbody></table></div></div></div></div>
+{% if 'edit' in perms %}<div class="card p-3 mt-3"><h5>إضافة مخزن / عنبر</h5><form method="post" action="/warehouses" class="input-group"><input class="form-control" name="name" placeholder="اسم المخزن" required><button class="btn btn-primary">إضافة</button></form></div>{% endif %}
+{% endblock %}
