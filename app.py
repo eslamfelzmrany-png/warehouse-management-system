@@ -1,141 +1,864 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, session
+from flask import Flask, render_template, request, redirect, url_for, flash, session, g, send_file, abort
 from werkzeug.security import generate_password_hash, check_password_hash
-import sqlite3, os
+import sqlite3, os, json, re
 from pathlib import Path
 from functools import wraps
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
-from openpyxl import load_workbook
+from openpyxl import load_workbook, Workbook
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'change-this-secret-key')
 DB = os.environ.get('DATABASE_PATH', 'warehouse.db')
-_db_parent = Path(DB).expanduser().resolve().parent
-_db_parent.mkdir(parents=True, exist_ok=True)
+Path(DB).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+
+# ---------------------------------------------------------------- permissions
+PERMS = {
+    'add': 'إضافة (شحنات/عملاء/وارد)',
+    'issue': 'صرف',
+    'stocktake': 'جرد',
+    'reports': 'التقارير',
+    'audit': 'مراجعة سجل التدقيق',
+    'edit': 'تعديل/حذف البيانات (مدير)',
+    'users': 'إدارة المستخدمين',
+}
+ROLES = {'admin': 'مدير', 'keeper': 'أمين مخزن', 'auditor': 'مراقب', 'user': 'مستخدم (قديم = أمين مخزن)'}
+ROLE_PERMS = {
+    'admin': set(PERMS),
+    'keeper': {'add', 'issue', 'stocktake'},
+    'user': {'add', 'issue', 'stocktake'},
+    'auditor': {'reports', 'audit'},
+}
+
 
 def conn():
-    c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def cols(c, table):
+    return [r['name'] for r in c.execute(f'PRAGMA table_info({table})')]
+
+
+def now():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def next_code(c, table, prefix, width, col='code'):
+    mx = 0
+    for r in c.execute(f'SELECT {col} FROM {table}'):
+        m = re.fullmatch(re.escape(prefix) + r'(\d+)', r[0] or '')
+        if m:
+            mx = max(mx, int(m.group(1)))
+    return f'{prefix}{mx + 1:0{width}d}'
+
 
 def init_db():
+    """Additive, idempotent migrations only. Nothing is dropped or deleted."""
     with conn() as c:
         c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, password TEXT, role TEXT);
         CREATE TABLE IF NOT EXISTS warehouses(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, unit TEXT, min_qty REAL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, day TEXT, permit TEXT, kind TEXT, item_id INTEGER, warehouse_id INTEGER, qty REAL, batch TEXT, expiry TEXT, notes TEXT, user TEXT);
+        CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL, phone TEXT DEFAULT '', notes TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, item_id INTEGER NOT NULL, customer_id INTEGER NOT NULL, prod_date TEXT DEFAULT '', expiry TEXT DEFAULT '', notes TEXT DEFAULT '', created_by TEXT, created_at TEXT);
+        CREATE TABLE IF NOT EXISTS stocktakes(id INTEGER PRIMARY KEY, day TEXT, batch_id INTEGER NOT NULL, book_qty REAL, actual_qty REAL, diff REAL, notes TEXT DEFAULT '', user TEXT);
+        CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY, ts TEXT, user TEXT, action TEXT, entity TEXT, entity_id INTEGER, label TEXT, changes TEXT);
         ''')
-        if not c.execute('SELECT 1 FROM users').fetchone(): c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)',('admin',generate_password_hash(os.environ.get('ADMIN_PASSWORD','ChangeMe123!')),'admin'))
-        if not c.execute('SELECT 1 FROM warehouses').fetchone(): c.execute('INSERT INTO warehouses(name) VALUES(?)',('المخزن الرئيسي',))
+        if 'perms' not in cols(c, 'users'):
+            c.execute('ALTER TABLE users ADD COLUMN perms TEXT')
+        if 'batch_id' not in cols(c, 'movements'):
+            c.execute('ALTER TABLE movements ADD COLUMN batch_id INTEGER')
+        c.execute('CREATE INDEX IF NOT EXISTS ix_mov_batch ON movements(batch_id)')
+        # legacy movements without a batch id are attached to a batch (rows are kept, never deleted)
+        legacy = c.execute('''SELECT m.id,m.item_id,m.batch,m.expiry,i.code icode FROM movements m JOIN items i ON i.id=m.item_id
+                              WHERE m.batch_id IS NULL ORDER BY m.id''').fetchall()
+        if legacy:
+            nm = 'عميل غير محدد (بيانات قديمة)'
+            cust = c.execute('SELECT id FROM customers WHERE name=?', (nm,)).fetchone()
+            cid = cust['id'] if cust else c.execute('INSERT INTO customers(code,name,notes) VALUES(?,?,?)',
+                                                    (next_code(c, 'customers', 'C', 4), nm, 'أُنشئ تلقائيًا للحركات السابقة')).lastrowid
+            for m in legacy:
+                base = (m['batch'] or '').strip() or f"OLD-{m['icode']}"
+                b = c.execute('SELECT id,item_id FROM batches WHERE code=?', (base,)).fetchone()
+                if b and b['item_id'] != m['item_id']:
+                    base = f"{base}-{m['icode']}"
+                    b = c.execute('SELECT id,item_id FROM batches WHERE code=?', (base,)).fetchone()
+                if not b:
+                    bid = c.execute('INSERT INTO batches(code,item_id,customer_id,expiry,notes,created_by,created_at) VALUES(?,?,?,?,?,?,?)',
+                                    (base, m['item_id'], cid, m['expiry'] or '', 'مرحّلة من بيانات قديمة', 'migration', now())).lastrowid
+                else:
+                    bid = b['id']
+                c.execute('UPDATE movements SET batch_id=? WHERE id=?', (bid, m['id']))
+        if not c.execute('SELECT 1 FROM users').fetchone():
+            c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', ('admin', generate_password_hash(os.environ.get('ADMIN_PASSWORD', 'ChangeMe123!')), 'admin'))
+        if not c.execute('SELECT 1 FROM warehouses').fetchone():
+            c.execute('INSERT INTO warehouses(name) VALUES(?)', ('المخزن الرئيسي',))
+
+
 init_db()
 
-def login_required(f):
-    @wraps(f)
-    def w(*a,**k):
-        if 'user' not in session: return redirect(url_for('login'))
-        return f(*a,**k)
-    return w
 
-def admin_required(f):
-    @wraps(f)
-    def w(*a,**k):
-        if session.get('role')!='admin': flash('هذه الصلاحية للمدير فقط'); return redirect(url_for('index'))
-        return f(*a,**k)
-    return w
+# ---------------------------------------------------------------- auth
+@app.before_request
+def load_user():
+    g.user = None
+    g.perms = set()
+    if 'user' in session:
+        with conn() as c:
+            u = c.execute('SELECT * FROM users WHERE username=?', (session['user'],)).fetchone()
+        if u:
+            g.user = u
+            if u['role'] == 'admin':
+                g.perms = set(PERMS)
+            elif u['perms'] is not None:
+                g.perms = {p for p in u['perms'].split(',') if p in PERMS}
+            else:
+                g.perms = set(ROLE_PERMS.get(u['role'], set()))
+        else:
+            session.clear()
 
-@app.route('/login', methods=['GET','POST'])
+
+@app.context_processor
+def inject():
+    return dict(perms=g.get('perms', set()), PERMS=PERMS, ROLES=ROLES, me=g.get('user'), today=date.today().isoformat())
+
+
+def need(perm=None):
+    def deco(f):
+        @wraps(f)
+        def w(*a, **k):
+            if not g.user:
+                return redirect(url_for('login'))
+            if perm and perm not in g.perms:
+                flash('ليست لديك صلاحية لهذه العملية')
+                return redirect(url_for('index'))
+            return f(*a, **k)
+        return w
+    return deco
+
+
+def audit(c, action, entity, eid, label, changes):
+    c.execute('INSERT INTO audit_log(ts,user,action,entity,entity_id,label,changes) VALUES(?,?,?,?,?,?,?)',
+              (now(), session.get('user'), action, entity, eid, label, json.dumps(changes, ensure_ascii=False, default=str)))
+
+
+def diff(old, new):
+    return {k: [old[k], new[k]] for k in new if str(old[k] if old[k] is not None else '') != str(new[k] if new[k] is not None else '')}
+
+
+def num(v, name='القيمة'):
+    try:
+        x = float(str(v).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f'{name} غير صالحة')
+    if x != x or x in (float('inf'), float('-inf')):
+        raise ValueError(f'{name} غير صالحة')
+    return x
+
+
+BAL = "COALESCE(SUM(CASE WHEN m.kind='in' THEN m.qty WHEN m.kind='out' THEN -m.qty ELSE 0 END),0)"
+
+
+def batch_balance(c, bid):
+    return c.execute(f"SELECT {BAL} b FROM movements m WHERE m.batch_id=?", (bid,)).fetchone()['b']
+
+
+def assert_nonneg(c, bids):
+    for bid in set(bids):
+        if bid is None:
+            continue
+        b = batch_balance(c, bid)
+        if b < -1e-9:
+            code = c.execute('SELECT code FROM batches WHERE id=?', (bid,)).fetchone()['code']
+            raise ValueError(f'العملية تجعل رصيد الشحنة {code} سالبًا ({b:g}). مرفوضة')
+
+
+def back(default='index'):
+    return redirect(request.referrer or url_for(default))
+
+
+@app.route('/login', methods=['GET', 'POST'])
 def login():
-    if request.method=='POST':
-        with conn() as c: u=c.execute('SELECT * FROM users WHERE username=?',(request.form['username'],)).fetchone()
-        if u and check_password_hash(u['password'],request.form['password']): session.update(user=u['username'],role=u['role']); return redirect(url_for('index'))
+    if request.method == 'POST':
+        with conn() as c:
+            u = c.execute('SELECT * FROM users WHERE username=?', (request.form['username'],)).fetchone()
+        if u and check_password_hash(u['password'], request.form['password']):
+            session.clear()
+            session['user'] = u['username']
+            return redirect(url_for('index'))
         flash('اسم المستخدم أو كلمة المرور غير صحيحة')
     return render_template('login.html')
+
+
 @app.route('/logout')
-def logout(): session.clear(); return redirect(url_for('login'))
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
+
+# ---------------------------------------------------------------- queries
+BATCH_SQL = f'''SELECT b.*,i.code icode,i.name iname,i.unit unit,c.code ccode,c.name cname,
+  COALESCE(SUM(CASE WHEN m.kind='in' THEN m.qty END),0) total_in,
+  COALESCE(SUM(CASE WHEN m.kind='out' THEN m.qty END),0) total_out,
+  {BAL} balance
+  FROM batches b JOIN items i ON i.id=b.item_id JOIN customers c ON c.id=b.customer_id
+  LEFT JOIN movements m ON m.batch_id=b.id'''
+
+
+def lists(c):
+    return dict(items=c.execute('SELECT * FROM items ORDER BY name').fetchall(),
+                customers=c.execute('SELECT * FROM customers ORDER BY name').fetchall(),
+                warehouses=c.execute('SELECT * FROM warehouses ORDER BY name').fetchall(),
+                batches=c.execute(BATCH_SQL + ' GROUP BY b.id ORDER BY b.code').fetchall())
+
+
+def create_customer(c, name, phone='', notes=''):
+    name = name.strip()
+    if not name:
+        raise ValueError('اسم العميل مطلوب')
+    code = next_code(c, 'customers', 'C', 4)
+    cid = c.execute('INSERT INTO customers(code,name,phone,notes) VALUES(?,?,?,?)', (code, name, phone, notes)).lastrowid
+    audit(c, 'create', 'customer', cid, f'{code} {name}', {'code': code, 'name': name})
+    return cid
+
+
+# ---------------------------------------------------------------- dashboard
 @app.route('/')
-@login_required
+@need()
 def index():
     with conn() as c:
-        items=c.execute('SELECT * FROM items ORDER BY name').fetchall(); wh=c.execute('SELECT * FROM warehouses ORDER BY name').fetchall()
-        rows=c.execute('''SELECT i.id,i.code,i.name,i.unit,COALESCE(SUM(CASE WHEN m.kind='in' THEN m.qty WHEN m.kind='out' THEN -m.qty ELSE 0 END),0) balance FROM items i LEFT JOIN movements m ON m.item_id=i.id GROUP BY i.id ORDER BY i.name''').fetchall()
-        moves=c.execute('''SELECT m.*,i.name item,w.name warehouse FROM movements m JOIN items i ON i.id=m.item_id JOIN warehouses w ON w.id=m.warehouse_id ORDER BY m.id DESC LIMIT 15''').fetchall()
-    return render_template('index.html',items=items,warehouses=wh,balances=rows,moves=moves,today=date.today().isoformat())
-@app.route('/items',methods=['POST'])
-@login_required
-@admin_required
-def add_item():
-    try:
-        with conn() as c: c.execute('INSERT INTO items(code,name,unit,min_qty) VALUES(?,?,?,?)',(request.form['code'],request.form['name'],request.form['unit'],float(request.form.get('min_qty') or 0)))
-        flash('تم إضافة الصنف')
-    except sqlite3.IntegrityError: flash('كود الصنف موجود بالفعل')
-    return redirect(url_for('index'))
-@app.route('/items/import', methods=['POST'])
-@login_required
-@admin_required
-def import_items():
-    uploaded = request.files.get('file')
-    if not uploaded or not uploaded.filename.lower().endswith(('.xlsx', '.xlsm')):
-        flash('اختر ملف Excel بصيغة .xlsx')
-        return redirect(url_for('index'))
-    try:
-        wb = load_workbook(BytesIO(uploaded.read()), read_only=True, data_only=True)
-        ws = wb['الأصناف'] if 'الأصناف' in wb.sheetnames else wb.active
-        headers = [str(c or '').strip() for c in next(ws.iter_rows(min_row=1, max_row=1, values_only=True))]
-        required = ['كود الصنف', 'اسم الصنف', 'الوحدة الأساسية']
-        if not all(h in headers for h in required):
-            flash('تنسيق الملف غير صحيح: الأعمدة المطلوبة غير موجودة')
-            return redirect(url_for('index'))
-        indexes = {h: headers.index(h) for h in required}
-        inserted = skipped = 0
-        with conn() as c:
-            for row in ws.iter_rows(min_row=2, values_only=True):
-                code = str(row[indexes['كود الصنف']] or '').strip()
-                name = str(row[indexes['اسم الصنف']] or '').strip()
-                unit = str(row[indexes['الوحدة الأساسية']] or '').strip()
-                if not code or not name or not unit:
-                    continue
-                exists = c.execute('SELECT 1 FROM items WHERE code=? OR name=?', (code, name)).fetchone()
-                if exists:
-                    skipped += 1
-                    continue
-                c.execute('INSERT INTO items(code,name,unit,min_qty) VALUES(?,?,?,0)', (code, name, unit))
-                inserted += 1
-        flash(f'تم استيراد {inserted} صنف، وتم تخطي {skipped} صنف موجود مسبقًا')
-    except Exception as e:
-        flash('تعذر استيراد الملف. تأكد من سلامة ملف Excel: ' + str(e)[:180])
-    return redirect(url_for('index'))
+        d = lists(c)
+        moves = c.execute('''SELECT m.*,b.code bcode,i.name item FROM movements m JOIN batches b ON b.id=m.batch_id JOIN items i ON i.id=b.item_id ORDER BY m.id DESC LIMIT 10''').fetchall()
+        stats = dict(items=len(d['items']), customers=len(d['customers']), batches=len(d['batches']),
+                     total=sum(b['balance'] for b in d['batches']),
+                     negative=sum(1 for b in d['batches'] if b['balance'] < 0))
+    return render_template('index.html', moves=moves, stats=stats, **d)
 
-@app.route('/warehouses',methods=['POST'])
-@login_required
-@admin_required
+
+# ---------------------------------------------------------------- shipments (batches)
+def check_dates(p, e):
+    if p and e and e < p:
+        raise ValueError('تاريخ الانتهاء قبل تاريخ الإنتاج')
+
+
+@app.route('/batches', methods=['GET', 'POST'])
+@need()
+def batches():
+    with conn() as c:
+        if request.method == 'POST':
+            if 'add' not in g.perms:
+                flash('ليست لديك صلاحية الإضافة')
+                return redirect(url_for('batches'))
+            try:
+                with c:
+                    f = request.form
+                    code = f.get('code', '').strip()
+                    item_id = int(f['item_id'])
+                    prod, exp = f.get('prod_date', '').strip(), f.get('expiry', '').strip()
+                    qty = num(f.get('qty'), 'الكمية')
+                    if qty <= 0:
+                        raise ValueError('الكمية يجب أن تكون أكبر من صفر')
+                    if not prod or not exp:
+                        raise ValueError('تاريخ الإنتاج والانتهاء مطلوبان')
+                    if not f.get('permit', '').strip():
+                        raise ValueError('رقم إذن السستم مطلوب')
+                    check_dates(prod, exp)
+                    if f.get('customer_id') == 'new':
+                        cust = create_customer(c, f.get('new_customer', ''), f.get('new_phone', ''))
+                    elif f.get('customer_id'):
+                        cust = int(f['customer_id'])
+                    else:
+                        raise ValueError('اختر العميل أو أنشئ عميلًا جديدًا')
+                    if not code:
+                        code = next_code(c, 'batches', 'B', 6)
+                    if c.execute('SELECT 1 FROM batches WHERE code=?', (code,)).fetchone():
+                        raise ValueError('كود الشحنة موجود بالفعل')
+                    notes = f.get('notes', '').strip()
+                    bid = c.execute('INSERT INTO batches(code,item_id,customer_id,prod_date,expiry,notes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                                    (code, item_id, cust, prod, exp, notes, session['user'], now())).lastrowid
+                    audit(c, 'create', 'batch', bid, code, dict(item_id=item_id, customer_id=cust, prod_date=prod, expiry=exp))
+                    wh = int(f.get('warehouse_id') or c.execute('SELECT id FROM warehouses LIMIT 1').fetchone()['id'])
+                    mid = c.execute('INSERT INTO movements(day,permit,kind,item_id,warehouse_id,qty,batch,expiry,notes,user,batch_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                                    (f.get('day') or date.today().isoformat(), f['permit'].strip(), 'in', item_id, wh, qty, code, exp, 'رصيد افتتاحي للشحنة', session['user'], bid)).lastrowid
+                    audit(c, 'create', 'movement', mid, f'إضافة {qty:g} للشحنة {code}', {'qty': qty, 'permit': f['permit']})
+                flash(f'تم إنشاء الشحنة {code} وتسجيل رصيدها')
+            except (ValueError, KeyError) as e:
+                flash(f'تعذر الحفظ: {e}')
+            return redirect(url_for('batches'))
+        d = lists(c)
+    return render_template('batches.html', **d)
+
+
+@app.route('/batches/<int:bid>/edit', methods=['GET', 'POST'])
+@need('edit')
+def batch_edit(bid):
+    with conn() as c:
+        b = c.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
+        if request.method == 'POST':
+            try:
+                with c:
+                    f = request.form
+                    new = dict(code=f['code'].strip(), item_id=int(f['item_id']), customer_id=int(f['customer_id']),
+                               prod_date=f['prod_date'].strip(), expiry=f['expiry'].strip(), notes=f.get('notes', '').strip())
+                    if not new['code']:
+                        raise ValueError('كود الشحنة مطلوب')
+                    check_dates(new['prod_date'], new['expiry'])
+                    if c.execute('SELECT 1 FROM batches WHERE code=? AND id<>?', (new['code'], bid)).fetchone():
+                        raise ValueError('كود الشحنة موجود بالفعل')
+                    ch = diff(b, new)
+                    if ch:
+                        c.execute('UPDATE batches SET code=?,item_id=?,customer_id=?,prod_date=?,expiry=?,notes=? WHERE id=?',
+                                  (new['code'], new['item_id'], new['customer_id'], new['prod_date'], new['expiry'], new['notes'], bid))
+                        c.execute('UPDATE movements SET item_id=?,batch=?,expiry=? WHERE batch_id=?', (new['item_id'], new['code'], new['expiry'], bid))
+                        audit(c, 'update', 'batch', bid, new['code'], ch)
+                flash('تم تعديل الشحنة وإعادة احتساب الأرصدة')
+                return redirect(url_for('batches'))
+            except (ValueError, KeyError) as e:
+                flash(f'تعذر الحفظ: {e}')
+        d = lists(c)
+    return render_template('batch_edit.html', b=b, **d)
+
+
+@app.route('/batches/<int:bid>/delete', methods=['POST'])
+@need('edit')
+def batch_delete(bid):
+    with conn() as c:
+        b = c.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
+        n = c.execute('SELECT COUNT(*) n FROM movements WHERE batch_id=?', (bid,)).fetchone()['n']
+        s = c.execute('SELECT COUNT(*) n FROM stocktakes WHERE batch_id=?', (bid,)).fetchone()['n']
+        if n or s:
+            flash(f'لا يمكن حذف شحنة لها {n} حركة و{s} جرد. احذف الحركات أولًا (مع التدقيق)')
+        else:
+            with c:
+                c.execute('DELETE FROM batches WHERE id=?', (bid,))
+                audit(c, 'delete', 'batch', bid, b['code'], dict(b))
+            flash('تم حذف الشحنة وسُجل ذلك في سجل التدقيق')
+    return redirect(url_for('batches'))
+
+
+# ---------------------------------------------------------------- movements
+def movement_filters(sql, p, q):
+    for key, col in (('item_id', 'b.item_id'), ('customer_id', 'b.customer_id'), ('batch_id', 'm.batch_id'), ('kind', 'm.kind')):
+        if q.get(key):
+            sql += f' AND {col}=?'
+            p.append(q[key])
+    if q.get('date_from'):
+        sql += ' AND m.day>=?'
+        p.append(q['date_from'])
+    if q.get('date_to'):
+        sql += ' AND m.day<=?'
+        p.append(q['date_to'])
+    if q.get('q'):
+        sql += ' AND (m.permit LIKE ? OR b.code LIKE ? OR i.name LIKE ? OR c.name LIKE ? OR m.user LIKE ? OR m.notes LIKE ?)'
+        p += [f"%{q['q']}%"] * 6
+    return sql, p
+
+
+@app.route('/movements', methods=['GET', 'POST'])
+@need()
+def movements():
+    if request.method == 'POST':
+        kind = request.form.get('kind')
+        perm = 'add' if kind == 'in' else 'issue'
+        if kind not in ('in', 'out') or perm not in g.perms:
+            flash('ليست لديك صلاحية هذه الحركة')
+            return back('movements')
+        try:
+            with conn() as c, c:
+                f = request.form
+                qty = num(f.get('qty'), 'الكمية')
+                if qty <= 0:
+                    raise ValueError('الكمية يجب أن تكون أكبر من صفر')
+                if not f.get('batch_id'):
+                    raise ValueError('كود الشحنة مطلوب')
+                bid = int(f['batch_id'])
+                b = c.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
+                if not f.get('permit', '').strip():
+                    raise ValueError('رقم إذن السستم مطلوب')
+                wh = int(f.get('warehouse_id') or c.execute('SELECT id FROM warehouses LIMIT 1').fetchone()['id'])
+                mid = c.execute('INSERT INTO movements(day,permit,kind,item_id,warehouse_id,qty,batch,expiry,notes,user,batch_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                                (f.get('day') or date.today().isoformat(), f['permit'].strip(), kind, b['item_id'], wh, qty, b['code'], b['expiry'], f.get('notes', ''), session['user'], bid)).lastrowid
+                assert_nonneg(c, [bid])
+                audit(c, 'create', 'movement', mid, f"{'إضافة' if kind == 'in' else 'صرف'} {qty:g} شحنة {b['code']}", {'permit': f['permit'], 'qty': qty})
+            flash('تم تسجيل الحركة')
+        except (ValueError, KeyError) as e:
+            flash(f'لم تُسجل الحركة: {e}')
+        return back('movements')
+    q = request.args
+    sql = '''SELECT m.*,b.code bcode,i.code icode,i.name iname,c.name cname FROM movements m JOIN batches b ON b.id=m.batch_id
+             JOIN items i ON i.id=b.item_id JOIN customers c ON c.id=b.customer_id WHERE 1=1'''
+    sql, p = movement_filters(sql, [], q)
+    with conn() as c:
+        rows = c.execute(sql + ' ORDER BY m.day DESC,m.id DESC LIMIT 500', p).fetchall()
+        d = lists(c)
+    return render_template('movements.html', rows=rows, q=q, **d)
+
+
+@app.route('/movements/<int:mid>/edit', methods=['GET', 'POST'])
+@need('edit')
+def movement_edit(mid):
+    with conn() as c:
+        m = c.execute('SELECT * FROM movements WHERE id=?', (mid,)).fetchone() or abort(404)
+        if request.method == 'POST':
+            try:
+                with c:
+                    f = request.form
+                    qty = num(f['qty'], 'الكمية')
+                    if qty <= 0 or f['kind'] not in ('in', 'out'):
+                        raise ValueError('كمية أو نوع غير صالح')
+                    bid = int(f['batch_id'])
+                    b = c.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
+                    new = dict(day=f['day'], permit=f['permit'].strip(), kind=f['kind'], qty=qty, batch_id=bid, notes=f.get('notes', ''))
+                    ch = diff(m, new)
+                    if ch:
+                        c.execute('UPDATE movements SET day=?,permit=?,kind=?,qty=?,batch_id=?,notes=?,item_id=?,batch=?,expiry=? WHERE id=?',
+                                  (new['day'], new['permit'], new['kind'], qty, bid, new['notes'], b['item_id'], b['code'], b['expiry'], mid))
+                        assert_nonneg(c, [m['batch_id'], bid])
+                        audit(c, 'update', 'movement', mid, f'حركة #{mid}', ch)
+                flash('تم تعديل الحركة وإعادة احتساب الأرصدة')
+                return redirect(url_for('movements'))
+            except (ValueError, KeyError) as e:
+                flash(f'تعذر الحفظ: {e}')
+        d = lists(c)
+    return render_template('movement_edit.html', m=m, **d)
+
+
+@app.route('/movements/<int:mid>/delete', methods=['POST'])
+@need('edit')
+def movement_delete(mid):
+    try:
+        with conn() as c, c:
+            m = c.execute('SELECT * FROM movements WHERE id=?', (mid,)).fetchone() or abort(404)
+            c.execute('DELETE FROM movements WHERE id=?', (mid,))
+            assert_nonneg(c, [m['batch_id']])
+            audit(c, 'delete', 'movement', mid, f'حركة #{mid}', dict(m))
+        flash('تم حذف الحركة وسُجل ذلك في سجل التدقيق')
+    except ValueError as e:
+        flash(f'تعذر الحذف: {e}')
+    return redirect(url_for('movements'))
+
+
+# ---------------------------------------------------------------- customers
+@app.route('/customers', methods=['GET', 'POST'])
+@need()
+def customers():
+    with conn() as c:
+        if request.method == 'POST':
+            if 'add' not in g.perms:
+                flash('ليست لديك صلاحية الإضافة')
+            else:
+                try:
+                    with c:
+                        create_customer(c, request.form.get('name', ''), request.form.get('phone', ''), request.form.get('notes', ''))
+                    flash('تم إنشاء العميل بكود تلقائي')
+                except ValueError as e:
+                    flash(str(e))
+            return redirect(url_for('customers'))
+        rows = c.execute(f'''SELECT c.*,COUNT(DISTINCT b.id) nb,{BAL} balance FROM customers c LEFT JOIN batches b ON b.customer_id=c.id
+                             LEFT JOIN movements m ON m.batch_id=b.id GROUP BY c.id ORDER BY c.code''').fetchall()
+    return render_template('customers.html', rows=rows)
+
+
+@app.route('/customers/<int:cid>/edit', methods=['GET', 'POST'])
+@need('edit')
+def customer_edit(cid):
+    with conn() as c:
+        r = c.execute('SELECT * FROM customers WHERE id=?', (cid,)).fetchone() or abort(404)
+        if request.method == 'POST':
+            new = dict(name=request.form['name'].strip(), phone=request.form.get('phone', '').strip(), notes=request.form.get('notes', '').strip())
+            if not new['name']:
+                flash('اسم العميل مطلوب')
+            else:
+                with c:
+                    ch = diff(r, new)
+                    if ch:
+                        c.execute('UPDATE customers SET name=?,phone=?,notes=? WHERE id=?', (new['name'], new['phone'], new['notes'], cid))
+                        audit(c, 'update', 'customer', cid, f"{r['code']} {r['name']}", ch)
+                flash('تم التعديل')
+                return redirect(url_for('customers'))
+    return render_template('customer_edit.html', r=r)
+
+
+@app.route('/customers/<int:cid>/delete', methods=['POST'])
+@need('edit')
+def customer_delete(cid):
+    with conn() as c:
+        r = c.execute('SELECT * FROM customers WHERE id=?', (cid,)).fetchone() or abort(404)
+        if c.execute('SELECT 1 FROM batches WHERE customer_id=?', (cid,)).fetchone():
+            flash('لا يمكن حذف عميل له شحنات. انقل شحناته لعميل آخر أولًا')
+        else:
+            with c:
+                c.execute('DELETE FROM customers WHERE id=?', (cid,))
+                audit(c, 'delete', 'customer', cid, f"{r['code']} {r['name']}", dict(r))
+            flash('تم حذف العميل وسُجل ذلك في سجل التدقيق')
+    return redirect(url_for('customers'))
+
+
+# ---------------------------------------------------------------- items
+@app.route('/items', methods=['GET', 'POST'])
+@need()
+def items():
+    with conn() as c:
+        if request.method == 'POST':
+            if 'edit' not in g.perms:
+                flash('إضافة الأصناف للمدير فقط')
+                return redirect(url_for('items'))
+            try:
+                with c:
+                    f = request.form
+                    code, name, unit = f['code'].strip(), f['name'].strip(), f['unit'].strip()
+                    if not (code and name and unit):
+                        raise ValueError('الكود والاسم والوحدة مطلوبة')
+                    iid = c.execute('INSERT INTO items(code,name,unit,min_qty) VALUES(?,?,?,?)', (code, name, unit, num(f.get('min_qty') or 0))).lastrowid
+                    audit(c, 'create', 'item', iid, f'{code} {name}', dict(code=code, name=name, unit=unit))
+                flash('تم إضافة الصنف')
+            except sqlite3.IntegrityError:
+                flash('كود الصنف موجود بالفعل')
+            except ValueError as e:
+                flash(str(e))
+            return redirect(url_for('items'))
+        qs = request.args.get('q', '')
+        rows = c.execute(f'''SELECT i.*,COUNT(DISTINCT b.id) nb,{BAL} balance FROM items i LEFT JOIN batches b ON b.item_id=i.id
+                             LEFT JOIN movements m ON m.batch_id=b.id WHERE i.code LIKE ? OR i.name LIKE ? GROUP BY i.id ORDER BY i.name''', (f'%{qs}%', f'%{qs}%')).fetchall()
+    return render_template('items.html', rows=rows, q=qs)
+
+
+@app.route('/items/<int:iid>/edit', methods=['GET', 'POST'])
+@need('edit')
+def item_edit(iid):
+    with conn() as c:
+        r = c.execute('SELECT * FROM items WHERE id=?', (iid,)).fetchone() or abort(404)
+        if request.method == 'POST':
+            try:
+                with c:
+                    f = request.form
+                    new = dict(code=f['code'].strip(), name=f['name'].strip(), unit=f['unit'].strip(), min_qty=num(f.get('min_qty') or 0))
+                    if not (new['code'] and new['name'] and new['unit']):
+                        raise ValueError('بيانات ناقصة')
+                    ch = diff(r, new)
+                    if ch:
+                        c.execute('UPDATE items SET code=?,name=?,unit=?,min_qty=? WHERE id=?', (*new.values(), iid))
+                        audit(c, 'update', 'item', iid, f"{r['code']} {r['name']}", ch)
+                flash('تم التعديل')
+                return redirect(url_for('items'))
+            except sqlite3.IntegrityError:
+                flash('كود الصنف موجود بالفعل')
+            except ValueError as e:
+                flash(str(e))
+    return render_template('item_edit.html', r=r)
+
+
+@app.route('/items/<int:iid>/delete', methods=['POST'])
+@need('edit')
+def item_delete(iid):
+    with conn() as c:
+        r = c.execute('SELECT * FROM items WHERE id=?', (iid,)).fetchone() or abort(404)
+        if c.execute('SELECT 1 FROM batches WHERE item_id=?', (iid,)).fetchone() or c.execute('SELECT 1 FROM movements WHERE item_id=?', (iid,)).fetchone():
+            flash('لا يمكن حذف صنف له شحنات أو حركات')
+        else:
+            with c:
+                c.execute('DELETE FROM items WHERE id=?', (iid,))
+                audit(c, 'delete', 'item', iid, f"{r['code']} {r['name']}", dict(r))
+            flash('تم حذف الصنف وسُجل ذلك في سجل التدقيق')
+    return redirect(url_for('items'))
+
+
+ALIASES = {'code': ('كود الصنف', 'كود', 'الكود', 'رقم الصنف', 'code', 'item code'),
+           'name': ('اسم الصنف', 'الصنف', 'الاسم', 'name', 'item name'),
+           'unit': ('الوحدة الأساسية', 'الوحدة', 'unit')}
+
+
+def cell(v):
+    if v is None:
+        return ''
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return re.sub(r'\s+', ' ', str(v)).strip()
+
+
+def import_rows(c, rows):
+    """Returns (inserted, skipped_existing, invalid_row_numbers). Existing items are never modified."""
+    it = iter(rows)
+    headers = None
+    n = 0
+    for r in it:
+        n += 1
+        hs = [cell(x).lower() for x in r]
+        idx = {k: next((hs.index(a.lower()) for a in al if a.lower() in hs), None) for k, al in ALIASES.items()}
+        if idx['code'] is not None and idx['name'] is not None:
+            headers = idx
+            break
+        if n >= 10:
+            break
+    if headers is None:
+        raise ValueError('الأعمدة المطلوبة (كود الصنف، اسم الصنف، الوحدة الأساسية) غير موجودة')
+    ins = skip = 0
+    bad = []
+    seen = set()
+    for r in it:
+        n += 1
+        if not r or all(x in (None, '') for x in r):
+            continue
+
+        def get(k):
+            i = headers[k]
+            return cell(r[i]) if i is not None and i < len(r) else ''
+        code, name, unit = get('code'), get('name'), get('unit') or 'وحدة'
+        if not code or not name:
+            bad.append(n)
+            continue
+        if code in seen or c.execute('SELECT 1 FROM items WHERE code=?', (code,)).fetchone():
+            skip += 1
+            continue
+        seen.add(code)
+        iid = c.execute('INSERT INTO items(code,name,unit,min_qty) VALUES(?,?,?,0)', (code, name, unit)).lastrowid
+        audit(c, 'create', 'item', iid, f'{code} {name}', {'source': 'excel import'})
+        ins += 1
+    return ins, skip, bad
+
+
+@app.route('/items/import', methods=['POST'])
+@need('edit')
+def import_items():
+    up = request.files.get('file')
+    if not up or not up.filename.lower().endswith(('.xlsx', '.xlsm')):
+        flash('اختر ملف Excel بصيغة .xlsx')
+        return redirect(url_for('items'))
+    try:
+        wb = load_workbook(BytesIO(up.read()), data_only=True)
+        ws = wb['الأصناف'] if 'الأصناف' in wb.sheetnames else wb.active
+        with conn() as c, c:
+            ins, skip, bad = import_rows(c, ws.iter_rows(values_only=True))
+        msg = f'تم استيراد {ins} صنف، وتخطي {skip} موجود مسبقًا'
+        if bad:
+            msg += f'، وصفوف ناقصة غير مستوردة: {bad[:10]}'
+        flash(msg)
+    except Exception as e:
+        flash('تعذر استيراد الملف: ' + str(e)[:200])
+    return redirect(url_for('items'))
+
+
+@app.route('/warehouses', methods=['POST'])
+@need('edit')
 def add_warehouse():
     try:
-        with conn() as c: c.execute('INSERT INTO warehouses(name) VALUES(?)',(request.form['name'],))
+        with conn() as c, c:
+            wid = c.execute('INSERT INTO warehouses(name) VALUES(?)', (request.form['name'].strip(),)).lastrowid
+            audit(c, 'create', 'warehouse', wid, request.form['name'], {})
         flash('تم إضافة المخزن')
-    except sqlite3.IntegrityError: flash('اسم المخزن موجود بالفعل')
-    return redirect(url_for('index'))
-@app.route('/movement',methods=['POST'])
-@login_required
-def movement():
-    kind=request.form['kind']; qty=float(request.form['qty'])
-    if qty<=0: flash('الكمية يجب أن تكون أكبر من صفر'); return redirect(url_for('index'))
+    except sqlite3.IntegrityError:
+        flash('اسم المخزن موجود بالفعل')
+    return back()
+
+
+# ---------------------------------------------------------------- stocktake
+@app.route('/stocktake', methods=['GET', 'POST'])
+@need()
+def stocktake():
     with conn() as c:
-        if kind=='out':
-            bal=c.execute("SELECT COALESCE(SUM(CASE WHEN kind='in' THEN qty WHEN kind='out' THEN -qty ELSE 0 END),0) b FROM movements WHERE item_id=? AND warehouse_id=?",(request.form['item_id'],request.form['warehouse_id'])).fetchone()['b']
-            if qty>bal: flash(f'الرصيد غير كافٍ. المتاح: {bal:g}'); return redirect(url_for('index'))
-        c.execute('INSERT INTO movements(day,permit,kind,item_id,warehouse_id,qty,batch,expiry,notes,user) VALUES(?,?,?,?,?,?,?,?,?,?)',(request.form['day'],request.form.get('permit',''),kind,request.form['item_id'],request.form['warehouse_id'],qty,request.form.get('batch',''),request.form.get('expiry',''),request.form.get('notes',''),session['user']))
-    flash('تم تسجيل الحركة بنجاح'); return redirect(url_for('index'))
-@app.route('/users',methods=['POST'])
-@login_required
-@admin_required
-def add_user():
+        if request.method == 'POST':
+            if 'stocktake' not in g.perms:
+                flash('ليست لديك صلاحية الجرد')
+                return redirect(url_for('stocktake'))
+            try:
+                with c:
+                    bid = int(request.form['batch_id'])
+                    c.execute('SELECT 1 FROM batches WHERE id=?', (bid,)).fetchone() or abort(404)
+                    actual = num(request.form['actual_qty'], 'الرصيد الفعلي')
+                    if actual < 0:
+                        raise ValueError('الرصيد الفعلي لا يكون سالبًا')
+                    book = batch_balance(c, bid)
+                    sid = c.execute('INSERT INTO stocktakes(day,batch_id,book_qty,actual_qty,diff,notes,user) VALUES(?,?,?,?,?,?,?)',
+                                    (request.form.get('day') or date.today().isoformat(), bid, book, actual, actual - book, request.form.get('notes', ''), session['user'])).lastrowid
+                    audit(c, 'create', 'stocktake', sid, f'جرد شحنة #{bid}', dict(book=book, actual=actual))
+                flash('تم تسجيل الجرد (لا يعدل الرصيد الدفتري تلقائيًا؛ التسوية بحركة رسمية)')
+            except (ValueError, KeyError) as e:
+                flash(f'تعذر الحفظ: {e}')
+            return redirect(url_for('stocktake'))
+        rows = c.execute('''SELECT s.*,b.code bcode,i.name iname,cu.name cname FROM stocktakes s JOIN batches b ON b.id=s.batch_id
+                            JOIN items i ON i.id=b.item_id JOIN customers cu ON cu.id=b.customer_id ORDER BY s.id DESC LIMIT 300''').fetchall()
+        d = lists(c)
+    return render_template('stocktake.html', rows=rows, **d)
+
+
+@app.route('/stocktake/<int:sid>/delete', methods=['POST'])
+@need('edit')
+def stocktake_delete(sid):
+    with conn() as c, c:
+        s = c.execute('SELECT * FROM stocktakes WHERE id=?', (sid,)).fetchone() or abort(404)
+        c.execute('DELETE FROM stocktakes WHERE id=?', (sid,))
+        audit(c, 'delete', 'stocktake', sid, f'جرد #{sid}', dict(s))
+    flash('تم حذف الجرد وسُجل ذلك')
+    return redirect(url_for('stocktake'))
+
+
+# ---------------------------------------------------------------- audit & users
+@app.route('/audit')
+@need('audit')
+def audit_view():
+    q = request.args
+    sql, p = 'SELECT * FROM audit_log WHERE 1=1', []
+    for k in ('entity', 'action', 'user'):
+        if q.get(k):
+            sql += f' AND {k}=?'
+            p.append(q[k])
+    if q.get('q'):
+        sql += ' AND (label LIKE ? OR changes LIKE ?)'
+        p += [f"%{q['q']}%"] * 2
+    with conn() as c:
+        rows = [dict(r, ch=json.loads(r['changes'] or '{}')) for r in c.execute(sql + ' ORDER BY id DESC LIMIT 500', p)]
+    return render_template('audit.html', rows=rows, q=q)
+
+
+@app.route('/users', methods=['GET', 'POST'])
+@need('users')
+def users():
+    with conn() as c:
+        if request.method == 'POST':
+            try:
+                with c:
+                    f = request.form
+                    role = f['role']
+                    if role not in ROLES:
+                        raise ValueError('دور غير صالح')
+                    uid = c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', (f['username'].strip(), generate_password_hash(f['password']), role)).lastrowid
+                    audit(c, 'create', 'user', uid, f['username'], {'role': role})
+                flash('تم إنشاء المستخدم')
+            except sqlite3.IntegrityError:
+                flash('اسم المستخدم مستخدم بالفعل')
+            except ValueError as e:
+                flash(str(e))
+            return redirect(url_for('users'))
+        rows = c.execute('SELECT * FROM users ORDER BY username').fetchall()
+    return render_template('users.html', rows=rows, ROLE_PERMS=ROLE_PERMS)
+
+
+@app.route('/users/<int:uid>', methods=['POST'])
+@need('users')
+def user_update(uid):
+    with conn() as c, c:
+        u = c.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone() or abort(404)
+        f = request.form
+        role = f['role'] if f['role'] in ROLES else u['role']
+        if u['username'] == session['user'] and role != 'admin':
+            flash('لا يمكنك إزالة صلاحية المدير عن نفسك')
+            return redirect(url_for('users'))
+        sel = [p for p in f.getlist('perm') if p in PERMS]
+        perms = None if f.get('use_default') else ','.join(sel)
+        ch = {}
+        if role != u['role']:
+            ch['role'] = [u['role'], role]
+        if perms != u['perms']:
+            ch['perms'] = [u['perms'], perms]
+        if f.get('password'):
+            c.execute('UPDATE users SET password=? WHERE id=?', (generate_password_hash(f['password']), uid))
+            ch['password'] = ['***', 'تم التغيير']
+        c.execute('UPDATE users SET role=?,perms=? WHERE id=?', (role, perms, uid))
+        if ch:
+            audit(c, 'update', 'user', uid, u['username'], ch)
+    flash('تم تحديث المستخدم')
+    return redirect(url_for('users'))
+
+
+# ---------------------------------------------------------------- reports
+REPORTS = {'batches': 'تقرير الشحنات', 'items': 'تقرير الأصناف', 'movements': 'تقرير الحركات',
+           'customers': 'أرصدة العملاء', 'totals': 'إجمالي الأرصدة', 'stocktake': 'تقرير الجرد'}
+
+
+def build_report(name, q):
+    c = conn()
     try:
-        with conn() as c: c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)',(request.form['username'],generate_password_hash(request.form['password']),request.form['role']))
-        flash('تم إنشاء المستخدم')
-    except sqlite3.IntegrityError: flash('اسم المستخدم مستخدم بالفعل')
-    return redirect(url_for('index'))
-@app.route('/report')
-@login_required
-def report():
+        if name == 'batches':
+            sql, p = BATCH_SQL + ' WHERE 1=1', []
+            for k, col in (('item_id', 'b.item_id'), ('customer_id', 'b.customer_id')):
+                if q.get(k):
+                    sql += f' AND {col}=?'
+                    p.append(q[k])
+            if q.get('date_from'):
+                sql += ' AND b.expiry>=?'
+                p.append(q['date_from'])
+            if q.get('date_to'):
+                sql += ' AND b.expiry<=?'
+                p.append(q['date_to'])
+            rows = c.execute(sql + ' GROUP BY b.id ORDER BY b.code', p).fetchall()
+            return (['كود الشحنة', 'كود الصنف', 'الصنف', 'العميل', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'وارد', 'منصرف', 'الرصيد'],
+                    [[r['code'], r['icode'], r['iname'], r['cname'], r['prod_date'], r['expiry'], r['total_in'], r['total_out'], r['balance']] for r in rows])
+        if name == 'items':
+            sql, p = f'''SELECT i.code,i.name,i.unit,COUNT(DISTINCT b.id) nb,{BAL} bal FROM items i LEFT JOIN batches b ON b.item_id=i.id LEFT JOIN movements m ON m.batch_id=b.id WHERE 1=1''', []
+            if q.get('item_id'):
+                sql += ' AND i.id=?'
+                p.append(q['item_id'])
+            rows = c.execute(sql + ' GROUP BY i.id ORDER BY i.name', p).fetchall()
+            return (['كود الصنف', 'الصنف', 'الوحدة', 'عدد الشحنات', 'الرصيد'], [list(r) for r in rows])
+        if name == 'movements':
+            sql = '''SELECT m.day,m.permit,CASE m.kind WHEN 'in' THEN 'إضافة' ELSE 'صرف' END k,b.code,i.name,c.name,m.qty,m.user,m.notes FROM movements m
+                     JOIN batches b ON b.id=m.batch_id JOIN items i ON i.id=b.item_id JOIN customers c ON c.id=b.customer_id WHERE 1=1'''
+            sql, p = movement_filters(sql, [], q)
+            rows = c.execute(sql + ' ORDER BY m.day,m.id', p).fetchall()
+            return (['التاريخ', 'رقم إذن السستم', 'النوع', 'كود الشحنة', 'الصنف', 'العميل', 'الكمية', 'المستخدم', 'ملاحظات'], [list(r) for r in rows])
+        if name == 'customers':
+            sql, p = f'''SELECT c.code,c.name,COUNT(DISTINCT b.id),{BAL} FROM customers c LEFT JOIN batches b ON b.customer_id=c.id LEFT JOIN movements m ON m.batch_id=b.id WHERE 1=1''', []
+            if q.get('customer_id'):
+                sql += ' AND c.id=?'
+                p.append(q['customer_id'])
+            rows = c.execute(sql + ' GROUP BY c.id ORDER BY c.code', p).fetchall()
+            return (['كود العميل', 'العميل', 'عدد الشحنات', 'الرصيد'], [list(r) for r in rows])
+        if name == 'totals':
+            one = lambda s: c.execute(s).fetchone()[0]
+            return (['البند', 'القيمة'], [['إجمالي الوارد', one("SELECT COALESCE(SUM(qty),0) FROM movements WHERE kind='in'")],
+                                          ['إجمالي المنصرف', one("SELECT COALESCE(SUM(qty),0) FROM movements WHERE kind='out'")],
+                                          ['إجمالي الرصيد', one(f'SELECT {BAL} FROM movements m')],
+                                          ['عدد الأصناف', one('SELECT COUNT(*) FROM items')],
+                                          ['عدد العملاء', one('SELECT COUNT(*) FROM customers')],
+                                          ['عدد الشحنات', one('SELECT COUNT(*) FROM batches')]])
+        if name == 'stocktake':
+            df, dt = q.get('date_from', ''), q.get('date_to', '')
+            rows = c.execute('''SELECT s.day,b.code,i.name,cu.name,s.book_qty,s.actual_qty,s.diff,s.user FROM stocktakes s JOIN batches b ON b.id=s.batch_id
+                                JOIN items i ON i.id=b.item_id JOIN customers cu ON cu.id=b.customer_id WHERE (?='' OR s.day>=?) AND (?='' OR s.day<=?) ORDER BY s.day,s.id''',
+                             (df, df, dt, dt)).fetchall()
+            return (['التاريخ', 'كود الشحنة', 'الصنف', 'العميل', 'الرصيد الدفتري', 'الرصيد الفعلي', 'الفارق', 'المسؤول'], [list(r) for r in rows])
+        abort(404)
+    finally:
+        c.close()
+
+
+@app.route('/reports')
+@app.route('/reports/<name>')
+@need('reports')
+def reports(name=None):
+    if not name:
+        return render_template('reports.html', REPORTS=REPORTS, name=None)
+    if name not in REPORTS:
+        abort(404)
+    head, rows = build_report(name, request.args)
+    term = request.args.get('q', '').strip().lower()
+    if term and name != 'movements':
+        rows = [r for r in rows if any(term in str(x).lower() for x in r)]
+    if request.args.get('export') == 'xlsx':
+        wb = Workbook()
+        ws = wb.active
+        ws.title = REPORTS[name][:30]
+        ws.sheet_view.rightToLeft = True
+        ws.append(head)
+        for r in rows:
+            ws.append(list(r))
+        buf = BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        return send_file(buf, as_attachment=True, download_name=f'{name}-{date.today().isoformat()}.xlsx',
+                         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     with conn() as c:
-        rows=c.execute('''SELECT i.code,i.name,i.unit,w.name warehouse,COALESCE(SUM(CASE WHEN m.kind='in' THEN m.qty WHEN m.kind='out' THEN -m.qty ELSE 0 END),0) balance FROM items i CROSS JOIN warehouses w LEFT JOIN movements m ON m.item_id=i.id AND m.warehouse_id=w.id GROUP BY i.id,w.id ORDER BY i.name,w.name''').fetchall()
-    return render_template('report.html',rows=rows)
-if __name__=='__main__': app.run(host='0.0.0.0',port=int(os.environ.get('PORT',5000)))
+        d = lists(c)
+    return render_template('reports.html', REPORTS=REPORTS, name=name, head=head, rows=rows, q=request.args, **d)
+
+
+@app.route('/report')
+@need('reports')
+def report():
+    return redirect(url_for('reports', name='items'))
+
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))

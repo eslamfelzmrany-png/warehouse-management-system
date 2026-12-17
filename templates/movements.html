@@ -1,0 +1,11 @@
+{% extends 'base.html' %}{% from '_m.html' import opts, batch_opts, mov_form %}{% block body %}
+<h3>الحركات</h3>
+{% if 'add' in perms or 'issue' in perms %}<div class="card p-3 mb-3"><h5>حركة جديدة</h5>{{ mov_form(batches, warehouses, today) }}</div>{% endif %}
+<form class="card p-3 mb-3 row g-2 filters flex-row"><div class="col-md-2"><input class="form-control" name="q" placeholder="بحث" value="{{q.q}}"></div>
+<div class="col-md-2"><select class="form-select" name="item_id"><option value="">كل الأصناف</option>{{opts(items,q.item_id)}}</select></div>
+<div class="col-md-2"><select class="form-select" name="customer_id"><option value="">كل العملاء</option>{{opts(customers,q.customer_id)}}</select></div>
+<div class="col-md-2"><select class="form-select" name="kind"><option value="">الكل</option><option value="in" {{'selected' if q.kind=='in'}}>إضافة</option><option value="out" {{'selected' if q.kind=='out'}}>صرف</option></select></div>
+<div class="col-md-2"><input class="form-control" type="date" name="date_from" value="{{q.date_from}}"></div><div class="col-md-2"><input class="form-control" type="date" name="date_to" value="{{q.date_to}}"></div>
+<div class="col-12"><button class="btn btn-secondary">تصفية</button> <a class="btn btn-outline-secondary" href="/reports/movements?{{request.query_string.decode()}}">تقرير/تصدير</a></div></form>
+<div class="card p-3"><div class="table-responsive"><table class="table table-sm"><thead><tr><th>#</th><th>التاريخ</th><th>إذن السستم</th><th>النوع</th><th>الشحنة</th><th>الصنف</th><th>العميل</th><th>الكمية</th><th>المستخدم</th><th></th></tr></thead><tbody>
+{% for m in rows %}<tr><td>{{m.id}}</td><td>{{m.day}}</td><td>{{m.permit}}</td><td>{{'إضافة' if m.kind=='in' else 'صرف'}}</td><td>{{m.bcode}}</td><td>{{m.iname}}</td><td>{{m.cname}}</td><td>{{'%g'|format(m.qty)}}</td><td>{{m.user}}</td><td>{% if 'edit' in perms %}<a href="/movements/{{m.id}}/edit">تعديل</a> <form class="d-inline" method="post" action="/movements/{{m.id}}/delete" onsubmit="return confirm('حذف الحركة؟')"><button class="btn btn-link text-danger p-0">حذف</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="10">لا توجد حركات</td></tr>{% endfor %}</tbody></table></div></div>{% endblock %}

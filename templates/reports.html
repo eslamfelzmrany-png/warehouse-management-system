@@ -1,0 +1,10 @@
+{% extends 'base.html' %}{% from '_m.html' import opts %}{% block body %}
+<h3>{{ REPORTS[name] if name else 'التقارير' }}</h3>
+{% if not name %}<div class="list-group">{% for k,v in REPORTS.items() %}<a class="list-group-item" href="/reports/{{k}}">{{v}}</a>{% endfor %}</div>{% else %}
+<div class="d-print-none mb-2">{% for k,v in REPORTS.items() %}<a class="btn btn-sm {{'btn-primary' if k==name else 'btn-outline-primary'}}" href="/reports/{{k}}">{{v}}</a> {% endfor %}</div>
+<form class="card p-3 mb-3 row g-2 flex-row filters"><div class="col-md-3"><input class="form-control" name="q" placeholder="بحث" value="{{q.q}}"></div>
+{% if name in ['batches','items','movements'] %}<div class="col-md-2"><select class="form-select" name="item_id"><option value="">كل الأصناف</option>{{opts(items,q.item_id)}}</select></div>{% endif %}
+{% if name in ['batches','customers','movements'] %}<div class="col-md-2"><select class="form-select" name="customer_id"><option value="">كل العملاء</option>{{opts(customers,q.customer_id)}}</select></div>{% endif %}
+{% if name in ['batches','movements','stocktake'] %}<div class="col-md-2"><input class="form-control" type="date" name="date_from" value="{{q.date_from}}" title="{{'انتهاء من' if name=='batches' else 'من تاريخ'}}"></div><div class="col-md-2"><input class="form-control" type="date" name="date_to" value="{{q.date_to}}"></div>{% endif %}
+<div class="col-12"><button class="btn btn-secondary">تصفية</button> <button type="button" class="btn btn-outline-dark" onclick="print()">طباعة</button> <a class="btn btn-success" href="?{{request.query_string.decode()}}&export=xlsx">تصدير Excel</a></div></form>
+<div class="card p-3"><div class="table-responsive"><table class="table table-sm table-bordered"><thead><tr>{% for h in head %}<th>{{h}}</th>{% endfor %}</tr></thead><tbody>{% for r in rows %}<tr>{% for x in r %}<td>{{ '%g'|format(x) if x is number else (x if x is not none else '') }}</td>{% endfor %}</tr>{% else %}<tr><td colspan="{{head|length}}">لا بيانات</td></tr>{% endfor %}</tbody></table></div><div class="text-muted">عدد الصفوف: {{rows|length}} — {{today}}</div></div>{% endif %}{% endblock %}
