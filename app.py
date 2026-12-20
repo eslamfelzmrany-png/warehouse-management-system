@@ -432,11 +432,15 @@ def lists(c):
                 batches=c.execute(BATCH_SQL + ' GROUP BY b.id ORDER BY b.code').fetchall())
 
 
-def create_customer(c, name, phone='', notes=''):
-    name = name.strip()
+def create_customer(c, name, code, phone='', notes=''):
+    name = (name or '').strip()
+    code = (code or '').strip()
+    if not code:
+        raise ValueError('كود العميل مطلوب')
     if not name:
         raise ValueError('اسم العميل مطلوب')
-    code = next_code(c, 'customers', 'C', 4)
+    if c.execute('SELECT 1 FROM customers WHERE code=?', (code,)).fetchone():
+        raise ValueError('كود العميل موجود بالفعل، اختر كودًا آخر')
     cid = c.execute('INSERT INTO customers(code,name,phone,notes) VALUES(?,?,?,?)', (code, name, phone, notes)).lastrowid
     audit(c, 'create', 'customer', cid, f'{code} {name}', {'code': code, 'name': name})
     return cid
@@ -488,7 +492,7 @@ def batches():
                     check_dates(prod, exp)
                     day = get_day(f)
                     if f.get('customer_id') == 'new':
-                        cust = create_customer(c, f.get('new_customer', ''), f.get('new_phone', ''))
+                        cust = create_customer(c, f.get('new_customer', ''), f.get('new_code', ''), f.get('new_phone', ''))
                     elif f.get('customer_id'):
                         cust = get_row(c, 'customers', get_int(f, 'customer_id', 'العميل'), 'العميل')['id']
                     else:
@@ -679,8 +683,8 @@ def customers():
             else:
                 try:
                     with c:
-                        create_customer(c, request.form.get('name', ''), request.form.get('phone', ''), request.form.get('notes', ''))
-                    flash('تم إنشاء العميل بكود تلقائي')
+                        create_customer(c, request.form.get('name', ''), request.form.get('code', ''), request.form.get('phone', ''), request.form.get('notes', ''))
+                    flash('تم إنشاء العميل')
                 except ValueError as e:
                     flash(str(e))
             return redirect(url_for('customers'))
@@ -868,6 +872,168 @@ def import_items():
     return redirect(url_for('items'))
 
 
+def xlsx_response(title, head, rows, filename):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = title[:30]
+    ws.sheet_view.rightToLeft = True
+    ws.append([safe_cell(h) for h in head])
+    for r in rows:
+        ws.append([safe_cell(x) for x in r])
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name=f'{filename}-{date.today().isoformat()}.xlsx',
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+@app.route('/items/export')
+@need()
+def export_items():
+    with conn() as c:
+        rows = c.execute(f'''SELECT i.code,i.name,i.unit,i.min_qty,COUNT(DISTINCT b.id) nb,{BAL} bal FROM items i LEFT JOIN batches b ON b.item_id=i.id
+                             LEFT JOIN movements m ON m.batch_id=b.id GROUP BY i.id ORDER BY i.name''').fetchall()
+    return xlsx_response('الأصناف', ['كود الصنف', 'اسم الصنف', 'الوحدة الأساسية', 'الحد الأدنى', 'عدد الشحنات', 'الرصيد'], [list(r) for r in rows], 'items')
+
+
+BATCH_HEAD = ['كود الشحنة', 'كود الصنف', 'الصنف', 'كود العميل', 'العميل', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'العنبر', 'الرصيد']
+
+
+@app.route('/batches/export')
+@need()
+def export_batches():
+    with conn() as c:
+        rows = c.execute(f'''SELECT b.code,i.code,i.name,cu.code,cu.name,b.prod_date,b.expiry,COALESCE(w.name,''),{BAL}
+                             FROM batches b JOIN items i ON i.id=b.item_id JOIN customers cu ON cu.id=b.customer_id
+                             LEFT JOIN movements m ON m.batch_id=b.id LEFT JOIN warehouses w ON w.id=m.warehouse_id
+                             GROUP BY b.id,m.warehouse_id ORDER BY b.code,w.name''').fetchall()
+    return xlsx_response('الشحنات', BATCH_HEAD, [list(r) for r in rows], 'batches')
+
+
+BATCH_ALIASES = {'code': ('كود الشحنة', 'رقم الشحنة', 'shipment code', 'batch code', 'batch'),
+                 'icode': ('كود الصنف', 'item code'),
+                 'ccode': ('كود العميل', 'customer code'),
+                 'prod': ('تاريخ الإنتاج', 'تاريخ الانتاج', 'production date', 'prod date'),
+                 'exp': ('تاريخ الانتهاء', 'expiry', 'expiry date'),
+                 'barn': ('العنبر', 'المخزن', 'عنبر', 'warehouse', 'barn'),
+                 'qty': ('الرصيد', 'الكمية', 'qty', 'quantity', 'balance'),
+                 'permit': ('رقم إذن السستم', 'رقم الإذن', 'permit'),
+                 'day': ('تاريخ الإضافة', 'day')}
+
+
+def day_cell(v):
+    if hasattr(v, 'strftime'):
+        return v.strftime('%Y-%m-%d')
+    return cell(v)
+
+
+def import_batches(c, rows):
+    """All-or-nothing, additive only: new batch codes with an opening 'in' movement per row.
+    Existing batch codes are skipped. Items/customers/warehouses must already exist.
+    Returns (inserted_batches, skipped_existing, errors)."""
+    it = iter(rows)
+    idx = None
+    n = 0
+    for r in it:
+        n += 1
+        hs = [cell(x).lower() for x in r]
+        cand = {k: next((hs.index(a.lower()) for a in al if a.lower() in hs), None) for k, al in BATCH_ALIASES.items()}
+        if all(cand[k] is not None for k in ('code', 'icode', 'ccode', 'prod', 'exp', 'barn', 'qty')):
+            idx = cand
+            break
+        if n >= 10:
+            break
+    if idx is None:
+        raise ValueError('الأعمدة المطلوبة: كود الشحنة، كود الصنف، كود العميل، تاريخ الإنتاج، تاريخ الانتهاء، العنبر، الرصيد')
+    errs, plan, skipped = [], [], 0
+    seen = {}
+    for r in it:
+        n += 1
+        if not r or all(x in (None, '') for x in r):
+            continue
+
+        def get(k, date_=False):
+            i = idx[k]
+            if i is None or i >= len(r):
+                return ''
+            return day_cell(r[i]) if date_ else cell(r[i])
+        code, icode, ccode, barn = get('code'), get('icode'), get('ccode'), get('barn')
+        prod, exp = get('prod', True), get('exp', True)
+        try:
+            if not (code and icode and ccode and barn):
+                raise ValueError('بيانات ناقصة')
+            item = c.execute('SELECT id FROM items WHERE code=?', (icode,)).fetchone()
+            cust = c.execute('SELECT id FROM customers WHERE code=?', (ccode,)).fetchone()
+            wh = c.execute('SELECT id FROM warehouses WHERE name=?', (barn,)).fetchone()
+            if not item:
+                raise ValueError(f'صنف غير موجود {icode}')
+            if not cust:
+                raise ValueError(f'عميل غير موجود {ccode}')
+            if not wh:
+                raise ValueError(f'عنبر/مخزن غير موجود {barn}')
+            qty = num(get('qty') or 0, 'الرصيد')
+            if qty < 0:
+                raise ValueError('رصيد سالب')
+            if not prod or not exp:
+                raise ValueError('تاريخ الإنتاج والانتهاء مطلوبان')
+            check_dates(prod, exp)
+            day = get('day', True) or date.today().isoformat()
+            if not is_date(day):
+                raise ValueError('تاريخ الإضافة غير صالح')
+        except ValueError as e:
+            errs.append(f'صف {n}: {e}')
+            continue
+        if c.execute('SELECT 1 FROM batches WHERE code=?', (code,)).fetchone():
+            skipped += 1
+            continue
+        key = (code, item['id'], cust['id'], prod, exp)
+        if code in seen and seen[code] != key:
+            errs.append(f'صف {n}: الشحنة {code} ببيانات مختلفة داخل الملف')
+            continue
+        seen[code] = key
+        if qty > 0:
+            plan.append((n, code, key, wh['id'], qty, get('permit') or 'استيراد Excel', day))
+        else:
+            plan.append((n, code, key, None, 0, '', day))
+    if errs:
+        return 0, skipped, errs
+    created = {}
+    for n, code, key, wid, qty, permit, day in plan:
+        if code not in created:
+            bid = c.execute('INSERT INTO batches(code,item_id,customer_id,prod_date,expiry,notes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                            (code, key[1], key[2], key[3], key[4], 'استيراد Excel', session['user'], now())).lastrowid
+            created[code] = bid
+            audit(c, 'create', 'batch', bid, code, {'source': 'excel import'})
+        if qty > 0:
+            mid = c.execute('INSERT INTO movements(day,permit,kind,item_id,warehouse_id,qty,batch,expiry,notes,user,batch_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                            (day, permit, 'in', key[1], wid, qty, code, key[4], 'رصيد افتتاحي (استيراد Excel)', session['user'], created[code])).lastrowid
+            audit(c, 'create', 'movement', mid, f'إضافة {qty:g} للشحنة {code}', {'source': 'excel import'})
+    return len(created), skipped, []
+
+
+@app.route('/batches/import', methods=['POST'])
+@need('edit')
+def import_batches_route():
+    up = request.files.get('file')
+    if not up or not up.filename.lower().endswith(('.xlsx', '.xlsm')):
+        flash('اختر ملف Excel بصيغة .xlsx')
+        return redirect(url_for('batches'))
+    try:
+        wb = load_workbook(BytesIO(up.read()), data_only=True)
+        ws = wb['الشحنات'] if 'الشحنات' in wb.sheetnames else wb.active
+        with conn() as c, c:
+            ins, skip, errs = import_batches(c, ws.iter_rows(values_only=True))
+            if errs:
+                c.rollback()
+        if errs:
+            flash('لم يُستورد شيء بسبب أخطاء: ' + ' | '.join(errs[:10]) + (f' ... (+{len(errs) - 10})' if len(errs) > 10 else ''))
+        else:
+            flash(f'تم استيراد {ins} شحنة، وتخطي {skip} صف لشحنات موجودة مسبقًا')
+    except Exception as e:
+        flash('تعذر استيراد الملف: ' + str(e)[:200])
+    return redirect(url_for('batches'))
+
+
 @app.route('/warehouses', methods=['POST'])
 @need('edit')
 def add_warehouse():
@@ -999,6 +1165,7 @@ def user_update(uid):
 
 # ---------------------------------------------------------------- reports
 REPORTS = {'batches': 'تقرير الشحنات', 'items': 'تقرير الأصناف', 'movements': 'تقرير الحركات',
+           'warehouses': 'أرصدة العنابر (بالشحنات والأصناف)', 'warehouse_items': 'أرصدة العنابر (ملخص الأصناف)',
            'customers': 'أرصدة العملاء', 'totals': 'إجمالي الأرصدة', 'stocktake': 'تقرير الجرد'}
 
 
@@ -1018,8 +1185,29 @@ def build_report(name, q):
                 sql += ' AND b.expiry<=?'
                 p.append(q['date_to'])
             rows = c.execute(sql + ' GROUP BY b.id ORDER BY b.code', p).fetchall()
-            return (['كود الشحنة', 'كود الصنف', 'الصنف', 'العميل', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'وارد', 'منصرف', 'الرصيد'],
-                    [[r['code'], r['icode'], r['iname'], r['cname'], r['prod_date'], r['expiry'], r['total_in'], r['total_out'], r['balance']] for r in rows])
+            wb_ = {}
+            for w in c.execute(f'SELECT m.batch_id bid,w.name,{BAL} bal FROM movements m JOIN warehouses w ON w.id=m.warehouse_id GROUP BY m.batch_id,w.id ORDER BY w.name'):
+                if w['bal']:
+                    wb_.setdefault(w['bid'], []).append(f"{w['name']}: {w['bal']:g}")
+            return (['كود الشحنة', 'كود الصنف', 'الصنف', 'العميل', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'وارد', 'منصرف', 'الرصيد', 'العنابر'],
+                    [[r['code'], r['icode'], r['iname'], r['cname'], r['prod_date'], r['expiry'], r['total_in'], r['total_out'], r['balance'], ' | '.join(wb_.get(r['id'], []))] for r in rows])
+        if name in ('warehouses', 'warehouse_items'):
+            sql = f'''SELECT w.name wname,b.code bcode,i.code icode,i.name iname,cu.name cname,b.prod_date,b.expiry,{BAL} bal
+                      FROM movements m JOIN warehouses w ON w.id=m.warehouse_id JOIN batches b ON b.id=m.batch_id
+                      JOIN items i ON i.id=b.item_id JOIN customers cu ON cu.id=b.customer_id WHERE 1=1'''
+            p = []
+            for k, col in (('warehouse_id', 'w.id'), ('item_id', 'i.id'), ('customer_id', 'cu.id')):
+                if q.get(k):
+                    sql += f' AND {col}=?'
+                    p.append(q[k])
+            if name == 'warehouses':
+                rows = c.execute(sql + ' GROUP BY w.id,b.id HAVING ABS(bal)>0.0000001 ORDER BY w.name,i.name,b.code', p).fetchall()
+                return (['العنبر', 'كود الشحنة', 'كود الصنف', 'الصنف', 'العميل', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'الرصيد'],
+                        [[r['wname'], r['bcode'], r['icode'], r['iname'], r['cname'], r['prod_date'], r['expiry'], r['bal']] for r in rows])
+            sql = sql.replace('SELECT w.name wname,b.code bcode,', 'SELECT w.name wname,COUNT(DISTINCT b.id) nb,MIN(b.expiry) first_exp,')
+            rows = c.execute(sql + ' GROUP BY w.id,i.id HAVING ABS(bal)>0.0000001 ORDER BY w.name,i.name', p).fetchall()
+            return (['العنبر', 'كود الصنف', 'الصنف', 'عدد الشحنات', 'أقرب انتهاء', 'الرصيد'],
+                    [[r['wname'], r['icode'], r['iname'], r['nb'], r['first_exp'], r['bal']] for r in rows])
         if name == 'items':
             sql, p = f'''SELECT i.code,i.name,i.unit,COUNT(DISTINCT b.id) nb,{BAL} bal FROM items i LEFT JOIN batches b ON b.item_id=i.id LEFT JOIN movements m ON m.batch_id=b.id WHERE 1=1''', []
             if q.get('item_id'):
@@ -1028,11 +1216,11 @@ def build_report(name, q):
             rows = c.execute(sql + ' GROUP BY i.id ORDER BY i.name', p).fetchall()
             return (['كود الصنف', 'الصنف', 'الوحدة', 'عدد الشحنات', 'الرصيد'], [list(r) for r in rows])
         if name == 'movements':
-            sql = '''SELECT m.day,m.permit,CASE m.kind WHEN 'in' THEN 'إضافة' ELSE 'صرف' END k,b.code,i.name,c.name,m.qty,m.user,m.notes FROM movements m
-                     JOIN batches b ON b.id=m.batch_id JOIN items i ON i.id=b.item_id JOIN customers c ON c.id=b.customer_id WHERE 1=1'''
+            sql = '''SELECT m.day,m.permit,CASE m.kind WHEN 'in' THEN 'إضافة' ELSE 'صرف' END k,b.code,i.name,c.name,COALESCE(w.name,''),b.prod_date,b.expiry,m.qty,m.user,m.notes FROM movements m
+                     LEFT JOIN warehouses w ON w.id=m.warehouse_id JOIN batches b ON b.id=m.batch_id JOIN items i ON i.id=b.item_id JOIN customers c ON c.id=b.customer_id WHERE 1=1'''
             sql, p = movement_filters(sql, [], q)
             rows = c.execute(sql + ' ORDER BY m.day,m.id', p).fetchall()
-            return (['التاريخ', 'رقم إذن السستم', 'النوع', 'كود الشحنة', 'الصنف', 'العميل', 'الكمية', 'المستخدم', 'ملاحظات'], [list(r) for r in rows])
+            return (['التاريخ', 'رقم إذن السستم', 'النوع', 'كود الشحنة', 'الصنف', 'العميل', 'العنبر', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'الكمية', 'المستخدم', 'ملاحظات'], [list(r) for r in rows])
         if name == 'customers':
             sql, p = f'''SELECT c.code,c.name,COUNT(DISTINCT b.id),{BAL} FROM customers c LEFT JOIN batches b ON b.customer_id=c.id LEFT JOIN movements m ON m.batch_id=b.id WHERE 1=1''', []
             if q.get('customer_id'):
@@ -1072,18 +1260,7 @@ def reports(name=None):
     if term and name != 'movements':
         rows = [r for r in rows if any(term in str(x).lower() for x in r)]
     if request.args.get('export') == 'xlsx':
-        wb = Workbook()
-        ws = wb.active
-        ws.title = REPORTS[name][:30]
-        ws.sheet_view.rightToLeft = True
-        ws.append([safe_cell(h) for h in head])
-        for r in rows:
-            ws.append([safe_cell(x) for x in r])
-        buf = BytesIO()
-        wb.save(buf)
-        buf.seek(0)
-        return send_file(buf, as_attachment=True, download_name=f'{name}-{date.today().isoformat()}.xlsx',
-                         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        return xlsx_response(REPORTS[name], head, rows, name)
     with conn() as c:
         d = lists(c)
     return render_template('reports.html', REPORTS=REPORTS, name=name, head=head, rows=rows, q=request.args, **d)
