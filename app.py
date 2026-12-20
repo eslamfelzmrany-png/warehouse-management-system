@@ -432,11 +432,15 @@ def lists(c):
                 batches=c.execute(BATCH_SQL + ' GROUP BY b.id ORDER BY b.code').fetchall())
 
 
-def create_customer(c, name, phone='', notes=''):
-    name = name.strip()
+def create_customer(c, name, code, phone='', notes=''):
+    name = (name or '').strip()
+    code = (code or '').strip()
+    if not code:
+        raise ValueError('كود العميل مطلوب')
     if not name:
         raise ValueError('اسم العميل مطلوب')
-    code = next_code(c, 'customers', 'C', 4)
+    if c.execute('SELECT 1 FROM customers WHERE code=?', (code,)).fetchone():
+        raise ValueError('كود العميل موجود بالفعل، اختر كودًا آخر')
     cid = c.execute('INSERT INTO customers(code,name,phone,notes) VALUES(?,?,?,?)', (code, name, phone, notes)).lastrowid
     audit(c, 'create', 'customer', cid, f'{code} {name}', {'code': code, 'name': name})
     return cid
@@ -488,7 +492,7 @@ def batches():
                     check_dates(prod, exp)
                     day = get_day(f)
                     if f.get('customer_id') == 'new':
-                        cust = create_customer(c, f.get('new_customer', ''), f.get('new_phone', ''))
+                        cust = create_customer(c, f.get('new_customer', ''), f.get('new_code', ''), f.get('new_phone', ''))
                     elif f.get('customer_id'):
                         cust = get_row(c, 'customers', get_int(f, 'customer_id', 'العميل'), 'العميل')['id']
                     else:
@@ -679,8 +683,8 @@ def customers():
             else:
                 try:
                     with c:
-                        create_customer(c, request.form.get('name', ''), request.form.get('phone', ''), request.form.get('notes', ''))
-                    flash('تم إنشاء العميل بكود تلقائي')
+                        create_customer(c, request.form.get('name', ''), request.form.get('code', ''), request.form.get('phone', ''), request.form.get('notes', ''))
+                    flash('تم إنشاء العميل')
                 except ValueError as e:
                     flash(str(e))
             return redirect(url_for('customers'))
