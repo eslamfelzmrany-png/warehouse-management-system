@@ -95,6 +95,7 @@ SCHEMA = [
     "CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL, phone TEXT DEFAULT '', notes TEXT DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, item_id INTEGER NOT NULL, customer_id INTEGER NOT NULL, prod_date TEXT DEFAULT '', expiry TEXT DEFAULT '', notes TEXT DEFAULT '', created_by TEXT, created_at TEXT)",
     "CREATE TABLE IF NOT EXISTS stocktakes(id INTEGER PRIMARY KEY, day TEXT, batch_id INTEGER NOT NULL, book_qty REAL, actual_qty REAL, diff REAL, notes TEXT DEFAULT '', user TEXT)",
+    'CREATE TABLE IF NOT EXISTS opening_imports(id INTEGER PRIMARY KEY, file_hash TEXT UNIQUE NOT NULL, customer_id INTEGER, day TEXT, rows INTEGER, pallets REAL, cartons REAL, created_by TEXT, created_at TEXT)',
     'CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY, ts TEXT, user TEXT, action TEXT, entity TEXT, entity_id INTEGER, label TEXT, changes TEXT)',
 ]
 LEGACY_CUSTOMER = 'عميل غير محدد (بيانات قديمة)'
@@ -1092,6 +1093,281 @@ def reports(name=None):
 @need('reports')
 def report():
     return redirect(url_for('reports', name='items'))
+
+
+# ---------------------------------------------------------------- opening balances import (additive only)
+import hashlib, tempfile
+
+OB_DAY = '2026-11-28'
+OB_CUSTOMER_CODE = '23'
+OB_EXPECTED = {  # barn: (rows, pallets, cartons) expected from the Fanar workbook
+    '10': (147, 522, 19115), '13': (103, 566, 22853), '14': (126, 521, 19685), '3': (102, 523, 17549),
+    '5': (12, 37, 1390), '7': (172, 678, 28397), '8': (117, 520, 23361)}
+OB_ALIASES = {
+    'barn': ('barn', 'العنبر', 'عنبر', 'رقم العنبر', 'المخزن', 'warehouse'),
+    'ship': ('shipment code', 'shipment', 'shipment no', 'كود الشحنة', 'رقم الشحنة', 'الشحنة', 'batch', 'batch code'),
+    'item': ('item name', 'item', 'اسم الصنف', 'الصنف', 'الاسم'),
+    'icode': ('item code', 'كود الصنف'),
+    'pallets': ('pallets', 'pallet', 'باليت', 'الباليت', 'عدد الباليت', 'بالتات', 'pallets balance'),
+    'cartons': ('cartons', 'carton', 'cartons balance', 'balance', 'الرصيد', 'رصيد', 'كراتين', 'الكراتين', 'عدد الكراتين', 'رصيد الكراتين'),
+}
+
+
+def ob_norm(v):
+    return re.sub(r'\s+', ' ', cell(v)).strip().casefold()
+
+
+def ob_barn(v):
+    s = cell(v)
+    m = re.search(r'\d+', s)
+    return str(int(m.group())) if m else ''
+
+
+def ob_parse(data, expected=True):
+    """Parse workbook bytes into rows + header/format errors. Does not touch the DB."""
+    wb = load_workbook(BytesIO(data), data_only=True, read_only=True)
+    best = None
+    for ws in wb.worksheets:
+        rows = list(ws.iter_rows(values_only=True))
+        for n, r in enumerate(rows[:10]):
+            hs = [ob_norm(x) for x in r]
+            idx = {k: next((hs.index(a.casefold()) for a in al if a.casefold() in hs), None) for k, al in OB_ALIASES.items()}
+            if all(idx[k] is not None for k in ('barn', 'ship', 'item', 'cartons')):
+                if best is None or len(rows) > len(best[2]):
+                    best = (ws.title, idx, rows[n + 1:], n + 2)
+                break
+    if best is None:
+        raise ValueError('لم أجد الأعمدة المطلوبة (العنبر، كود الشحنة، اسم الصنف، الكراتين، [الباليت]) في أي ورقة')
+    sheet, idx, rows, first = best
+    out, errs = [], []
+    for k, r in enumerate(rows):
+        rn = first + k
+        if not r or all(x in (None, '') for x in r):
+            continue
+
+        def g_(key):
+            i = idx[key]
+            return r[i] if i is not None and i < len(r) else None
+        barn, ship, item = ob_barn(g_('barn')), cell(g_('ship')), cell(g_('item'))
+        try:
+            cartons = num(g_('cartons'), 'الكراتين') if cell(g_('cartons')) != '' else 0.0
+            pallets = num(g_('pallets'), 'الباليت') if cell(g_('pallets')) != '' else 0.0
+        except ValueError as e:
+            errs.append((rn, str(e)))
+            continue
+        if cartons == 0 and pallets == 0:
+            continue  # zero rows are not opening balances
+        if not barn:
+            errs.append((rn, 'العنبر مفقود'))
+        elif expected and barn not in OB_EXPECTED:
+            errs.append((rn, f'عنبر غير متوقع: {barn}'))
+        if not ship:
+            errs.append((rn, 'كود الشحنة مفقود'))
+        if not item:
+            errs.append((rn, 'اسم الصنف مفقود'))
+        if cartons <= 0 or pallets < 0:
+            errs.append((rn, f'قيمة غير صالحة (كراتين={cartons:g}، باليت={pallets:g}) - يجب أن تكون الكراتين موجبة'))
+        out.append(dict(rn=rn, barn=barn, ship=ship, item=item, icode=cell(g_('icode')), pallets=pallets, cartons=cartons))
+    return sheet, out, errs
+
+
+def ob_analyze(c, data, cust_code, expected=True):
+    """Full validation against the DB (read-only). Returns a report dict; report['ok'] says whether commit is allowed."""
+    h = hashlib.sha256(data).hexdigest()
+    rep = dict(hash=h, errors=[], warnings=[], rows=[], barns={}, ok=False, customer=None, sheet='', total=[0, 0.0, 0.0], recon=[], new_batches=0, reused_batches=0)
+    try:
+        sheet, rows, perr = ob_parse(data, expected)
+    except Exception as e:
+        rep['errors'].append(f'تعذر قراءة الملف: {str(e)[:200]}')
+        return rep
+    rep['sheet'] = sheet
+    rep['errors'] += [f'صف {rn}: {m}' for rn, m in perr]
+    cust = None
+    for code in dict.fromkeys([cust_code, f'C{int(cust_code):04d}' if cust_code.isdigit() else None]):
+        if code:
+            cust = c.execute('SELECT * FROM customers WHERE code=?', (code,)).fetchone()
+            if cust:
+                break
+    if cust is None:
+        rep['errors'].append(f'العميل بكود {cust_code} غير موجود. لن يتم إنشاؤه تلقائيًا')
+    rep['customer'] = cust
+    if c.execute('SELECT 1 FROM opening_imports WHERE file_hash=?', (h,)).fetchone():
+        rep['errors'].append('هذا الملف استُورد من قبل بالفعل (حماية من التكرار)')
+    items = {}
+    for it in c.execute('SELECT * FROM items'):
+        items.setdefault(ob_norm(it['name']), []).append(it)
+    by_code = {it['code']: it for v in items.values() for it in v}
+    seen = {}
+    for r in rows:
+        it = None
+        if r['icode']:
+            it = by_code.get(r['icode'])
+            if it is None:
+                rep['errors'].append(f"صف {r['rn']}: كود الصنف {r['icode']} غير موجود")
+            elif ob_norm(it['name']) != ob_norm(r['item']):
+                rep['errors'].append(f"صف {r['rn']}: كود الصنف {r['icode']} لا يطابق الاسم '{r['item']}'")
+        else:
+            cands = items.get(ob_norm(r['item']), [])
+            if not cands:
+                rep['errors'].append(f"صف {r['rn']}: الصنف '{r['item']}' غير موجود (لن يتم إنشاء أصناف)")
+            elif len(cands) > 1:
+                rep['errors'].append(f"صف {r['rn']}: اسم الصنف '{r['item']}' يطابق أكثر من صنف")
+            else:
+                it = cands[0]
+        r['item_row'] = it
+        k = (r['ship'], it['id'] if it else r['item'], r['barn'])
+        if k in seen:
+            rep['warnings'].append(f"صف {r['rn']} يكرر الصف {seen[k]} (نفس الشحنة والصنف والعنبر) - يُسجَّل كحركة مستقلة")
+        seen.setdefault(k, r['rn'])
+        b = rep['barns'].setdefault(r['barn'], [0, 0.0, 0.0])
+        b[0] += 1; b[1] += r['pallets']; b[2] += r['cartons']
+    rep['rows'] = rows
+    rep['total'] = [len(rows), sum(r['pallets'] for r in rows), sum(r['cartons'] for r in rows)]
+    rep['recon'] = []
+    if expected:
+        for barn in sorted(set(OB_EXPECTED) | set(rep['barns']), key=lambda x: int(x) if x.isdigit() else 0):
+            e = OB_EXPECTED.get(barn, (0, 0, 0))
+            a = rep['barns'].get(barn, [0, 0.0, 0.0])
+            good = (a[0], a[1], a[2]) == tuple(e)
+            rep['recon'].append(dict(barn=barn, exp=e, act=tuple(a), ok=good))
+            if not good:
+                rep['errors'].append(f'عدم تطابق الإجماليات للعنبر {barn}: المتوقع {e}، الفعلي {tuple(a)}')
+        te = (sum(v[0] for v in OB_EXPECTED.values()), sum(v[1] for v in OB_EXPECTED.values()), sum(v[2] for v in OB_EXPECTED.values()))
+        if tuple(rep['total']) != te:
+            rep['errors'].append(f'عدم تطابق الإجمالي العام: المتوقع {te}، الفعلي {tuple(rep["total"])}')
+        rep['expected_total'] = te
+    if not rows:
+        rep['errors'].append('لا توجد صفوف أرصدة غير صفرية')
+    # batch-code planning (read-only): one batch per (shipment code, item); code reused only for the same customer+item
+    ship_items = {}
+    for r in rows:
+        if r['item_row']:
+            ship_items.setdefault(r['ship'], set()).add(r['item_row']['id'])
+    plan = {}
+    for r in rows:
+        it = r['item_row']
+        if not it or not cust:
+            continue
+        key = (r['ship'], it['id'])
+        if key not in plan:
+            code = r['ship'] if len(ship_items[r['ship']]) == 1 else f"{r['ship']}-{it['code']}"
+            ex = c.execute('SELECT * FROM batches WHERE code=?', (code,)).fetchone()
+            if ex and not (ex['item_id'] == it['id'] and ex['customer_id'] == cust['id']):
+                code = f"{code}-{cust['code']}"
+                ex = c.execute('SELECT * FROM batches WHERE code=?', (code,)).fetchone()
+                if ex and not (ex['item_id'] == it['id'] and ex['customer_id'] == cust['id']):
+                    rep['errors'].append(f"صف {r['rn']}: تعذر اختيار كود شحنة فريد للشحنة {r['ship']}")
+                    continue
+            plan[key] = (code, ex['id'] if ex else None)
+        r['bcode'] = plan[key][0]
+    rep['plan'] = plan
+    rep['new_batches'] = sum(1 for v in plan.values() if v[1] is None)
+    rep['reused_batches'] = sum(1 for v in plan.values() if v[1] is not None)
+    # duplicate protection at row level: same permit already booked for the same batch+barn
+    permit = f'OB-{cust_code}-{OB_DAY}'
+    rep['permit'] = permit
+    if cust and c.execute('SELECT 1 FROM movements WHERE permit=? LIMIT 1', (permit,)).fetchone():
+        rep['errors'].append(f'توجد حركات سابقة بنفس رقم الإذن {permit}. تم إيقاف الاستيراد لمنع التكرار')
+    rep['ok'] = not rep['errors']
+    return rep
+
+
+def ob_commit(c, rep, user):
+    """Insert batches (new codes only) and 'in' movements inside the caller's transaction. Never touches items."""
+    cust = rep['customer']
+    items_before = c.execute('SELECT COUNT(*), COALESCE(SUM(id),0), group_concat(code||name) FROM items ORDER BY 1').fetchone()
+    wh = {}
+    for r in rep['rows']:
+        if r['barn'] not in wh:
+            name = f"عنبر {r['barn']}"
+            row = c.execute('SELECT id FROM warehouses WHERE name IN (?,?,?,?)', (name, f"Barn {r['barn']}", r['barn'], f"عنبر{r['barn']}")).fetchone()
+            wh[r['barn']] = row['id'] if row else c.execute('INSERT INTO warehouses(name) VALUES(?)', (name,)).lastrowid
+    bids = {}
+    nb = 0
+    for key, (code, bid) in rep['plan'].items():
+        if bid is None:
+            it = next(r['item_row'] for r in rep['rows'] if (r['ship'], r['item_row']['id']) == key)
+            bid = c.execute('INSERT INTO batches(code,item_id,customer_id,notes,created_by,created_at) VALUES(?,?,?,?,?,?)',
+                            (code, it['id'], cust['id'], 'رصيد افتتاحي - استيراد Excel', user, now())).lastrowid
+            nb += 1
+        bids[key] = bid
+    mv = 0
+    for r in rep['rows']:
+        it = r['item_row']
+        bid = bids[(r['ship'], it['id'])]
+        c.execute('INSERT INTO movements(day,permit,kind,item_id,warehouse_id,qty,batch,expiry,notes,user,batch_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                  (OB_DAY, rep['permit'], 'in', it['id'], wh[r['barn']], r['cartons'], r['bcode'], '',
+                   f"رصيد افتتاحي - عنبر {r['barn']} - باليت {r['pallets']:g} - كراتين {r['cartons']:g}", user, bid))
+        mv += 1
+    # verify inside the transaction; any mismatch raises and the caller rolls back
+    got = c.execute('SELECT COUNT(*), COALESCE(SUM(qty),0) FROM movements WHERE permit=?', (rep['permit'],)).fetchone()
+    if got[0] != len(rep['rows']) or abs(got[1] - rep['total'][2]) > 1e-6:
+        raise ValueError(f'فشل التحقق بعد الإدخال: {tuple(got)} مقابل {rep["total"]}')
+    if tuple(c.execute('SELECT COUNT(*), COALESCE(SUM(id),0), group_concat(code||name) FROM items ORDER BY 1').fetchone()) != tuple(items_before):
+        raise ValueError('تم اكتشاف تغيير في الأصناف - أُلغي الاستيراد')
+    c.execute('INSERT INTO opening_imports(file_hash,customer_id,day,rows,pallets,cartons,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
+              (rep['hash'], cust['id'], OB_DAY, mv, rep['total'][1], rep['total'][2], user, now()))
+    audit(c, 'create', 'movement', None, f"استيراد أرصدة افتتاحية للعميل {cust['code']} ({mv} صف)",
+          {'file_sha256': rep['hash'], 'day': OB_DAY, 'rows': mv, 'pallets': rep['total'][1], 'cartons': rep['total'][2], 'new_batches': nb, 'permit': rep['permit']})
+    return mv, nb
+
+
+def ob_tmp(h):
+    return os.path.join(tempfile.gettempdir(), f'wms-ob-{h}.xlsx')
+
+
+@app.route('/opening-import', methods=['GET', 'POST'])
+@need('edit')
+def opening_import():
+    if request.method == 'GET':
+        return render_template('opening_import.html', rep=None, cust_code=OB_CUSTOMER_CODE, day=OB_DAY, expected=OB_EXPECTED, commit=False, done=None)
+    f = request.form
+    cust_code = (f.get('customer_code') or OB_CUSTOMER_CODE).strip()
+    expected = f.get('enforce_totals', '1') == '1'
+    act = f.get('action', 'preview')
+    if act == 'commit':
+        h = re.sub(r'[^0-9a-f]', '', f.get('file_hash', ''))
+        try:
+            data = Path(ob_tmp(h)).read_bytes()
+        except OSError:
+            flash('انتهت صلاحية المعاينة. ارفع الملف وعاين من جديد')
+            return redirect(url_for('opening_import'))
+    else:
+        up = request.files.get('file')
+        if not up or not up.filename.lower().endswith(('.xlsx', '.xlsm')):
+            flash('اختر ملف Excel بصيغة .xlsx')
+            return redirect(url_for('opening_import'))
+        data = up.read()
+    c = conn()
+    c.isolation_level = None
+    try:
+        if act != 'commit':
+            rep = ob_analyze(c, data, cust_code, expected)
+            if rep['ok']:
+                Path(ob_tmp(rep['hash'])).write_bytes(data)
+            return render_template('opening_import.html', rep=rep, cust_code=cust_code, day=OB_DAY, expected=OB_EXPECTED, commit=rep['ok'], done=None, enforce=expected)
+        c.execute('BEGIN IMMEDIATE')  # re-validate under the write lock so concurrent submits cannot double-import
+        try:
+            rep = ob_analyze(c, data, cust_code, expected)
+            if not rep['ok']:
+                c.execute('ROLLBACK')
+                return render_template('opening_import.html', rep=rep, cust_code=cust_code, day=OB_DAY, expected=OB_EXPECTED, commit=False, done=None, enforce=expected)
+            mv, nb = ob_commit(c, rep, session['user'])
+            c.execute('COMMIT')
+        except BaseException as e:
+            if c.in_transaction:
+                c.execute('ROLLBACK')
+            if isinstance(e, ValueError):
+                flash(f'تم التراجع عن الاستيراد بالكامل: {e}')
+                return redirect(url_for('opening_import'))
+            raise
+        try:
+            os.unlink(ob_tmp(rep['hash']))
+        except OSError:
+            pass
+        return render_template('opening_import.html', rep=rep, cust_code=cust_code, day=OB_DAY, expected=OB_EXPECTED, commit=False, done=(mv, nb), enforce=expected)
+    finally:
+        c.close()
 
 
 if __name__ == '__main__':

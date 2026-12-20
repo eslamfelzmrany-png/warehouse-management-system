@@ -170,6 +170,112 @@ def bal_by_item(db):
     return {r[0]: r[1] for r in db.execute("select item_id,sum(case kind when 'in' then qty else -qty end) from movements group by item_id")}
 
 
+
+def ob_book(rows, header=('Barn', 'Shipment Code', 'Item Name', 'Pallets', 'Cartons')):
+    from openpyxl import Workbook
+    wb = Workbook(); ws = wb.active; ws.append(list(header))
+    for r in rows:
+        ws.append(list(r))
+    b = BytesIO(); wb.save(b); return b.getvalue()
+
+
+def ob_synthetic():
+    """Synthetic workbook that matches OB_EXPECTED exactly (test data only, not the real Fanar rows)."""
+    exp = {'10': (147, 522, 19115), '13': (103, 566, 22853), '14': (126, 521, 19685), '3': (102, 523, 17549),
+           '5': (12, 37, 1390), '7': (172, 678, 28397), '8': (117, 520, 23361)}
+    rows, n = [], 0
+    for barn, (cnt, pal, car) in exp.items():
+        for i in range(cnt):
+            n += 1
+            p = pal // cnt + (1 if i < pal % cnt else 0)
+            q = car // cnt + (1 if i < car % cnt else 0)
+            rows.append((int(barn), f'S{n % 300}', f'Item {n % 2}', p, q))
+    rows.insert(5, (10, 'ZERO', 'Item 0', 0, 0))
+    return rows
+
+
+class OpeningImport(unittest.TestCase):
+    def setup(self):
+        m, f = load()
+        c = login(m)
+        c.post('/items', dict(code='A0', name='Item 0', unit='u'))
+        c.post('/items', dict(code='A1', name='Item 1', unit='u'))
+        db = sqlite3.connect(f)
+        for i in range(22):
+            db.execute('INSERT INTO customers(code,name) VALUES(?,?)', (f'C{i+1:04d}', f'x{i}'))
+        db.execute("INSERT INTO customers(code,name) VALUES('C0023','Fanar')"); db.commit()
+        return m, f, c, db
+
+    def preview(self, c, data, **kw):
+        d = dict(action='preview', file=(BytesIO(data), 'a.xlsx')); d.update(kw)
+        return c.post('/opening-import', d, content_type='multipart/form-data').get_data(as_text=True)
+
+    def test_full_flow_and_duplicate(self):
+        m, f, c, db = self.setup()
+        data = ob_book(ob_synthetic())
+        items_before = db.execute('select * from items order by id').fetchall()
+        mv0 = db.execute('select count(*) from movements').fetchone()[0]
+        h = self.preview(c, data)
+        self.assertIn('تأكيد الاستيراد (779 صف)', h)
+        self.assertEqual(db.execute('select count(*) from movements').fetchone()[0], mv0)  # preview writes nothing
+        import hashlib
+        fh = hashlib.sha256(data).hexdigest()
+        r = c.post('/opening-import', dict(action='commit', file_hash=fh, customer_code='23', enforce_totals='1')).get_data(as_text=True)
+        self.assertIn('تم الاستيراد: 779 حركة', r)
+        self.assertEqual(db.execute("select count(*),sum(qty) from movements where permit='OB-23-2026-11-28' and day='2026-11-28' and kind='in'").fetchone(), (779, 132350.0))
+        self.assertEqual(db.execute('select count(*) from warehouses where name like "عنبر%"').fetchone()[0], 7)
+        self.assertEqual(db.execute('select count(*) from movements m left join batches b on b.id=m.batch_id where b.customer_id is null').fetchone()[0], 0)
+        self.assertEqual(db.execute('select * from items order by id').fetchall(), items_before)
+        self.assertIn('132350', c.get('/customers').get_data(as_text=True))
+        # duplicate protection: same file, and commit replay
+        self.assertIn('استُورد من قبل', self.preview(c, data))
+        c.post('/opening-import', dict(action='commit', file_hash=fh, customer_code='23', enforce_totals='1'))
+        self.assertEqual(db.execute('select count(*) from movements where permit="OB-23-2026-11-28"').fetchone()[0], 779)
+        # modified file (one qty changed) still blocked by permit guard
+        rows = ob_synthetic(); rows[0] = rows[0][:4] + (rows[0][4] + 1,)
+        self.assertIn('منع التكرار', self.preview(c, ob_book(rows), enforce_totals='0'))
+
+    def test_shipment_multi_items(self):
+        m, f, c, db = self.setup()
+        data = ob_book([(10, 'SH1', 'Item 0', 2, 20), (10, 'SH1', 'Item 1', 1, 10), (3, 'SH1', 'Item 0', 1, 5)])
+        h = self.preview(c, data, enforce_totals='0')
+        self.assertIn('تأكيد الاستيراد (3 صف)', h)
+        import hashlib
+        c.post('/opening-import', dict(action='commit', file_hash=hashlib.sha256(data).hexdigest(), customer_code='23', enforce_totals='0'))
+        codes = sorted(r[0] for r in db.execute('select code from batches'))
+        self.assertEqual(codes, ['SH1-A0', 'SH1-A1'])
+        self.assertEqual(db.execute("select count(*) from movements where permit like 'OB-%'").fetchone()[0], 3)
+
+    def test_validation_blocks_everything(self):
+        m, f, c, db = self.setup()
+        before = [db.execute(f'select count(*) from {t}').fetchone()[0] for t in ('items', 'movements', 'batches', 'warehouses')]
+        for rows, msg in [([(10, 'S', 'Missing item', 1, 5)], 'غير موجود'),
+                          ([(10, 'S', 'Item 0', 1, -5)], 'غير صالحة'),
+                          ([(10, '', 'Item 0', 1, 5)], 'كود الشحنة مفقود'),
+                          ([(99, 'S', 'Item 0', 1, 5)], 'عنبر غير متوقع')]:
+            h = self.preview(c, ob_book(rows))
+            self.assertIn(msg, h); self.assertNotIn('تأكيد الاستيراد', h)
+        self.assertIn('عدم تطابق الإجماليات', self.preview(c, ob_book([(10, 'S', 'Item 0', 1, 5)])))
+        self.assertIn('العميل بكود 99 غير موجود', self.preview(c, ob_book([(10, 'S', 'Item 0', 1, 5)]), customer_code='99', enforce_totals='0'))
+        self.assertIn('لم أجد الأعمدة', self.preview(c, ob_book([], header=('a', 'b'))))
+        self.assertEqual(before, [db.execute(f'select count(*) from {t}').fetchone()[0] for t in ('items', 'movements', 'batches', 'warehouses')])
+
+    def test_rollback_on_failure(self):
+        m, f, c, db = self.setup()
+        data = ob_book([(10, 'SH1', 'Item 0', 2, 20), (3, 'SH2', 'Item 1', 1, 5)])
+        import hashlib
+        self.preview(c, data, enforce_totals='0')
+        with mock.patch.object(m, 'audit', side_effect=ValueError('boom')):
+            c.post('/opening-import', dict(action='commit', file_hash=hashlib.sha256(data).hexdigest(), customer_code='23', enforce_totals='0'))
+        for t in ('movements', 'batches', 'opening_imports'):
+            self.assertEqual(db.execute(f'select count(*) from {t}').fetchone()[0], 0, t)
+        self.assertEqual(db.execute('select count(*) from warehouses').fetchone()[0], 1)
+
+    def test_requires_edit_perm(self):
+        m, f, c, db = self.setup()
+        self.assertEqual(Client(m.app).get('/opening-import').status_code, 302)
+
+
 class Startup(unittest.TestCase):
     def test_secret_key_required(self):
         for v in (None, '', 'change-this-secret-key', 'short'):
@@ -219,7 +325,7 @@ class Csrf(unittest.TestCase):
     def test_every_post_requires_token(self):
         m, f, c = T.flow(self)
         posts = ['/login', '/logout', '/batches', '/batches/1/edit', '/batches/1/delete', '/movements', '/movements/1/edit', '/movements/1/delete',
-                 '/customers', '/customers/1/edit', '/customers/1/delete', '/items', '/items/1/edit', '/items/1/delete', '/items/import',
+                 '/customers', '/customers/1/edit', '/customers/1/delete', '/items', '/items/1/edit', '/items/1/delete', '/items/import', '/opening-import',
                  '/warehouses', '/stocktake', '/stocktake/1/delete', '/users', '/users/1']
         post_rules = {r.rule for r in m.app.url_map.iter_rules() if 'POST' in r.methods}
         self.assertEqual(len(post_rules), len(posts), post_rules)
