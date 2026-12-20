@@ -90,8 +90,29 @@ class T(unittest.TestCase):
         m, f = load()
         c = login(m)
         c.post('/items', dict(code='A', name='Item A', unit='u'))
-        c.post('/batches', dict(item_id=1, customer_id='new', new_customer='Cust', prod_date='2024-01-01', expiry='2025-01-01', qty='10', permit='P1'))
+        c.post('/batches', dict(item_id=1, customer_id='new', new_customer='Cust', new_code='C0001', prod_date='2024-01-01', expiry='2025-01-01', qty='10', permit='P1'))
         return m, f, c
+
+    def test_manual_customer_code(self):
+        m, f, c = self.flow()
+        db = sqlite3.connect(f)
+        before = db.execute('select id,code,name from customers order by id').fetchall()
+        n = lambda: db.execute('select count(*) from customers').fetchone()[0]
+        for bad in ('', '   '):
+            r = c.post('/customers', dict(name='X', code=bad), follow_redirects=True).get_data(as_text=True)
+            self.assertIn('كود العميل مطلوب', r)
+        r = c.post('/customers', dict(name='X', code='C0001'), follow_redirects=True).get_data(as_text=True)
+        self.assertIn('كود العميل موجود بالفعل', r)
+        self.assertEqual(n(), 1)
+        c.post('/customers', dict(name='Fanar', code=' 23 '))
+        self.assertEqual(db.execute("select name from customers where code='23'").fetchone()[0], 'Fanar')
+        r = c.post('/customers', dict(name='Dup', code='23'), follow_redirects=True).get_data(as_text=True)
+        self.assertIn('كود العميل موجود بالفعل', r)
+        for code in ('', '23'):
+            c.post('/batches', dict(item_id=1, customer_id='new', new_customer='Y', new_code=code, prod_date='2024-01-01', expiry='2025-01-01', qty='1', permit='P9'))
+        self.assertEqual(n(), 2)
+        self.assertEqual(db.execute('select count(*) from batches').fetchone()[0], 1)
+        self.assertEqual(db.execute('select id,code,name from customers order by id').fetchall()[:1], before)
 
     def test_flow_and_guard(self):
         m, f, c = self.flow()
@@ -111,7 +132,7 @@ class T(unittest.TestCase):
         a = db.execute("select changes from audit_log where entity='movement' and action='update'").fetchone()[0]
         self.assertIn('qty', a)
         # customer change recalculates customer balance
-        c.post('/customers', dict(name='Other'))
+        c.post('/customers', dict(name='Other', code='C0002'))
         c.post('/batches/1/edit', dict(code='B000001', item_id=1, customer_id=2, prod_date='2024-01-01', expiry='2025-01-01'))
         rep = c.get('/reports/customers').get_data(as_text=True)
         self.assertIn('Other', rep)
