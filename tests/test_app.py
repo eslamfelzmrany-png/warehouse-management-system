@@ -215,6 +215,64 @@ def ob_synthetic():
     return rows
 
 
+class WarehouseBatchBalances(unittest.TestCase):
+    def setup(self):
+        m, f = load()
+        c = login(m)
+        c.post('/items', dict(code='A1', name='Item 1', unit='u'))
+        c.post('/warehouses', dict(name='B3'))
+        c.post('/warehouses', dict(name='B5'))
+        db = sqlite3.connect(f)
+        db.execute("INSERT INTO customers(code,name) VALUES('77','Cust')"); db.commit()
+        return m, f, c, db
+
+    def xl(self, r):
+        return [list(x) for x in load_workbook(BytesIO(r.data)).active.iter_rows(values_only=True)]
+
+    def mk(self, rows):
+        from openpyxl import Workbook
+        wb = Workbook(); ws = wb.active
+        for r in rows:
+            ws.append(r)
+        b = BytesIO(); wb.save(b)
+        return b.getvalue()
+
+    def test_import_export_and_reports(self):
+        m, f, c, db = self.setup()
+        head = ['كود الشحنة', 'كود الصنف', 'كود العميل', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'العنبر', 'الرصيد']
+        data = self.mk([head, ['S1', 'A1', '77', '2026-01-01', '2027-01-01', 'B3', 10], ['S1', 'A1', '77', '2026-01-01', '2027-01-01', 'B5', 5]])
+        c.post('/batches/import', dict(file=(BytesIO(data), 'b.xlsx')), content_type='multipart/form-data')
+        self.assertEqual(db.execute('select count(*) from batches').fetchone()[0], 1)
+        rows = self.xl(c.get('/reports/warehouses?export=xlsx'))
+        self.assertEqual(rows[0][:2], ['العنبر', 'كود الشحنة'])
+        self.assertEqual({(r[0], r[1], r[5], r[6], r[7]) for r in rows[1:]}, {('B3', 'S1', '2026-01-01', '2027-01-01', 10), ('B5', 'S1', '2026-01-01', '2027-01-01', 5)})
+        self.assertEqual(len(self.xl(c.get('/reports/warehouse_items?export=xlsx&warehouse_id=%d' % db.execute("select id from warehouses where name='B3'").fetchone()[0]))), 2)
+        self.assertEqual(self.xl(c.get('/reports/batches?export=xlsx'))[1][9], 'B3: 10 | B5: 5')
+        self.assertEqual(c.get('/reports/movements').status_code, 200)
+        ex = self.xl(c.get('/batches/export'))
+        self.assertEqual(len(ex), 3)
+        # re-importing the export is idempotent
+        c.post('/batches/import', dict(file=(BytesIO(self.mk(ex)), 'b.xlsx')), content_type='multipart/form-data')
+        self.assertEqual(db.execute('select count(*) from batches').fetchone()[0], 1)
+        self.assertEqual(db.execute('select count(*) from movements').fetchone()[0], 2)
+        self.assertEqual(len(self.xl(c.get('/items/export'))), 2)
+
+    def test_bad_import_is_rejected_whole(self):
+        m, f, c, db = self.setup()
+        head = ['كود الشحنة', 'كود الصنف', 'كود العميل', 'تاريخ الإنتاج', 'تاريخ الانتهاء', 'العنبر', 'الرصيد']
+        data = self.mk([head, ['S1', 'A1', '77', '2026-01-01', '2027-01-01', 'B3', 10], ['S2', 'NOPE', '77', '2026-01-01', '2027-01-01', 'B3', 1]])
+        c.post('/batches/import', dict(file=(BytesIO(data), 'b.xlsx')), content_type='multipart/form-data')
+        self.assertEqual(db.execute('select count(*) from batches').fetchone()[0], 0)
+        self.assertEqual(db.execute('select count(*) from movements').fetchone()[0], 0)
+
+    def test_import_requires_admin(self):
+        m, f, c, db = self.setup()
+        c.post('/users', dict(action='create', username='k', password='Keeper-Pass-123', role='keeper'))
+        k = login(m, 'k', 'Keeper-Pass-123')
+        self.assertEqual(k.post('/batches/import', dict(file=(BytesIO(b'x'), 'b.xlsx')), content_type='multipart/form-data').status_code, 302)
+        self.assertEqual(k.get('/items/export').status_code, 200)
+
+
 class OpeningImport(unittest.TestCase):
     def setup(self):
         m, f = load()
@@ -346,7 +404,7 @@ class Csrf(unittest.TestCase):
     def test_every_post_requires_token(self):
         m, f, c = T.flow(self)
         posts = ['/login', '/logout', '/batches', '/batches/1/edit', '/batches/1/delete', '/movements', '/movements/1/edit', '/movements/1/delete',
-                 '/customers', '/customers/1/edit', '/customers/1/delete', '/items', '/items/1/edit', '/items/1/delete', '/items/import', '/opening-import',
+                 '/customers', '/customers/1/edit', '/customers/1/delete', '/items', '/items/1/edit', '/items/1/delete', '/items/import', '/batches/import', '/opening-import',
                  '/warehouses', '/stocktake', '/stocktake/1/delete', '/users', '/users/1']
         post_rules = {r.rule for r in m.app.url_map.iter_rules() if 'POST' in r.methods}
         self.assertEqual(len(post_rules), len(posts), post_rules)
