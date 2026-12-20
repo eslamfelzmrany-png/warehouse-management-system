@@ -1,0 +1,8 @@
+{% extends 'base.html' %}{% from '_m.html' import opts %}{% block body %}<h3>تعديل شحنة {{b.code}}</h3><div class="card p-3"><form method="post" class="row g-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<div class="col-md-4"><label>كود الشحنة</label><input class="form-control" name="code" value="{{b.code}}" required></div>
+<div class="col-md-4"><label>الصنف</label><select class="form-select" name="item_id">{{opts(items,b.item_id)}}</select></div>
+<div class="col-md-4"><label>العميل</label><select class="form-select" name="customer_id">{{opts(customers,b.customer_id)}}</select></div>
+<div class="col-md-4"><label>تاريخ الإنتاج</label><input class="form-control" type="date" name="prod_date" value="{{b.prod_date}}"></div>
+<div class="col-md-4"><label>تاريخ الانتهاء</label><input class="form-control" type="date" name="expiry" value="{{b.expiry}}"></div>
+<div class="col-md-4"><label>ملاحظات</label><input class="form-control" name="notes" value="{{b.notes}}"></div>
+<div class="col-12"><button class="btn btn-primary">حفظ</button> <a href="/batches" class="btn btn-outline-secondary">إلغاء</a></div></form></div>{% endblock %}
