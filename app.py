@@ -1547,5 +1547,50 @@ def opening_import():
         c.close()
 
 
+# ---------------------------------------------------------------- reset stock data (admin only)
+RESET_WORD = 'تفريغ'
+RESET_TABLES = (('items', 'الأصناف'), ('batches', 'الشحنات والأرصدة'), ('movements', 'الحركات'),
+                ('stocktakes', 'سجلات الجرد'), ('opening_imports', 'استيرادات الأرصدة الافتتاحية'))
+
+
+def backup_db():
+    path = f"{Path(DB).expanduser().resolve()}.backup-{datetime.now():%Y%m%d-%H%M%S-%f}"
+    src, dst = conn(), sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return path
+
+
+@app.route('/reset', methods=['GET', 'POST'])
+@need()
+def reset_data():
+    if g.user['role'] != 'admin':
+        flash('ليست لديك صلاحية لهذه العملية')
+        return redirect(url_for('index'))
+    if request.method == 'POST':
+        if request.form.get('confirm', '').strip() != RESET_WORD:
+            flash(f'لم يتم الحذف: اكتب كلمة «{RESET_WORD}» للتأكيد')
+        elif not check_password_hash(g.user['password'], request.form.get('password', '')):
+            flash('لم يتم الحذف: كلمة المرور غير صحيحة')
+        else:
+            path = backup_db()  # if the backup fails, nothing is deleted
+            c = conn()
+            try:
+                with c:
+                    counts = {t: c.execute(f'DELETE FROM {t}').rowcount for t, _ in RESET_TABLES}
+                    audit(c, 'delete', 'reset', None, 'تفريغ الأصناف والأرصدة والحركات',
+                          dict(counts, backup=os.path.basename(path)))
+            finally:
+                c.close()
+            flash('تم تفريغ الأصناف والأرصدة والحركات. حُفظت نسخة احتياطية على الخادم قبل الحذف')
+        return redirect(url_for('reset_data'))
+    with conn() as c:
+        counts = [(label, c.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]) for t, label in RESET_TABLES]
+    return render_template('reset.html', counts=counts, word=RESET_WORD)
+
+
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
