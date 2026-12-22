@@ -2,5 +2,21 @@
 {% if 'edit' in perms %}<div class="row g-3 mb-3"><div class="col-md-6"><div class="card p-3"><h5>إضافة صنف</h5><form method="post" class="row g-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><div class="col-4"><input class="form-control" name="code" placeholder="الكود" required></div><div class="col-5"><input class="form-control" name="name" placeholder="الاسم" required></div><div class="col-3"><input class="form-control" name="unit" placeholder="الوحدة" required></div><div class="col-6"><input class="form-control" name="min_qty" type="number" step=".001" placeholder="حد أدنى"></div><div class="col-6"><button class="btn btn-primary w-100">إضافة</button></div></form></div></div>
 <div class="col-md-6"><div class="card p-3"><h5>استيراد من Excel</h5><form method="post" action="/items/import" enctype="multipart/form-data" class="row g-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><div class="col-8"><input class="form-control" type="file" name="file" accept=".xlsx,.xlsm" required></div><div class="col-4"><button class="btn btn-success w-100">استيراد</button></div><div class="form-text">أعمدة: كود الصنف، اسم الصنف، الوحدة الأساسية. الأكواد الموجودة تُتخطى ولا تُعدل.</div></form></div></div></div>{% endif %}
 <div class="card p-3"><div class="mb-2"><a class="btn btn-success btn-sm" href="/items/export">تصدير الأصناف Excel</a></div><form class="input-group mb-2"><input class="form-control" name="q" value="{{q}}" placeholder="بحث بالكود أو الاسم"><button class="btn btn-secondary">بحث</button></form>
-<div class="table-responsive"><table class="table table-sm"><thead><tr><th>الكود</th><th>الصنف</th><th>الوحدة</th><th>الشحنات</th><th>الرصيد</th><th></th></tr></thead><tbody>
-{% for r in rows %}<tr><td>{{r.code}}</td><td>{{r.name}}</td><td>{{r.unit}}</td><td>{{r.nb}}</td><td>{{'%g'|format(r.balance)}}</td><td>{% if 'edit' in perms %}<a href="/items/{{r.id}}/edit">تعديل</a> <form class="d-inline" method="post" action="/items/{{r.id}}/delete" onsubmit="return confirm('حذف الصنف؟')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-link text-danger p-0">حذف</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="6">لا توجد أصناف</td></tr>{% endfor %}</tbody></table></div></div>{% endblock %}
+{% if 'edit' in perms and rows %}<form id="bulk" method="post" action="/items/delete-selected" class="mb-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button id="bulk-btn" class="btn btn-danger btn-sm">حذف المحدد (<span id="bulk-n">0</span>)</button></form>{% endif %}
+<div class="table-responsive"><table class="table table-sm"><thead><tr>{% if 'edit' in perms %}<th><input type="checkbox" class="form-check-input" id="check-all" aria-label="تحديد الكل"></th>{% endif %}<th>الكود</th><th>الصنف</th><th>الوحدة</th><th>الشحنات</th><th>الرصيد</th><th></th></tr></thead><tbody>
+{% for r in rows %}<tr>{% if 'edit' in perms %}<td><input type="checkbox" class="form-check-input row-check" name="ids" value="{{r.id}}" form="bulk" aria-label="تحديد {{r.name}}"></td>{% endif %}<td>{{r.code}}</td><td>{{r.name}}</td><td>{{r.unit}}</td><td>{{r.nb}}</td><td>{{'%g'|format(r.balance)}}</td><td>{% if 'edit' in perms %}<a href="/items/{{r.id}}/edit">تعديل</a> <form class="d-inline" method="post" action="/items/{{r.id}}/delete" onsubmit="return confirm('حذف الصنف؟')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-link text-danger p-0">حذف</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="7">لا توجد أصناف</td></tr>{% endfor %}</tbody></table></div></div>
+{% if 'edit' in perms and rows %}<script>
+(() => {
+  const all = document.getElementById('check-all'), boxes = [...document.querySelectorAll('.row-check')];
+  const btn = document.getElementById('bulk-btn'), n = document.getElementById('bulk-n');
+  const update = () => {
+    const k = boxes.filter(b => b.checked).length;
+    n.textContent = k; btn.disabled = !k;
+    all.checked = k === boxes.length; all.indeterminate = k > 0 && k < boxes.length;
+  };
+  all.addEventListener('change', () => { boxes.forEach(b => b.checked = all.checked); update(); });
+  boxes.forEach(b => b.addEventListener('change', update));
+  document.getElementById('bulk').addEventListener('submit', e => { if (!confirm('حذف ' + n.textContent + ' صنف؟')) e.preventDefault(); });
+  update();
+})();
+</script>{% endif %}{% endblock %}

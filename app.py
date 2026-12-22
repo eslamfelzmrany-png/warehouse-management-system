@@ -797,6 +797,32 @@ def item_delete(iid):
     return redirect(url_for('items'))
 
 
+@app.route('/items/delete-selected', methods=['POST'])
+@need('edit')
+def items_delete_selected():
+    ids = {int(x) for x in request.form.getlist('ids') if x.isascii() and x.isdigit() and len(x) < 19}
+    if not ids:
+        flash('لم تحدد أي صنف')
+        return redirect(url_for('items'))
+    done = kept = 0
+    with conn() as c, c:
+        for iid in sorted(ids):
+            r = c.execute('SELECT * FROM items WHERE id=?', (iid,)).fetchone()
+            if not r:
+                continue
+            if c.execute('SELECT 1 FROM batches WHERE item_id=?', (iid,)).fetchone() or c.execute('SELECT 1 FROM movements WHERE item_id=?', (iid,)).fetchone():
+                kept += 1
+                continue
+            c.execute('DELETE FROM items WHERE id=?', (iid,))
+            audit(c, 'delete', 'item', iid, f"{r['code']} {r['name']}", dict(r))
+            done += 1
+    msg = f'تم حذف {done} صنف'
+    if kept:
+        msg += f'، ولم يُحذف {kept} لأن لها شحنات أو حركات'
+    flash(msg)
+    return redirect(url_for('items'))
+
+
 ALIASES = {'code': ('كود الصنف', 'كود', 'الكود', 'رقم الصنف', 'code', 'item code'),
            'name': ('اسم الصنف', 'الصنف', 'الاسم', 'name', 'item name'),
            'unit': ('الوحدة الأساسية', 'الوحدة', 'unit')}

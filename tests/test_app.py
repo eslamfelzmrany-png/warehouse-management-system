@@ -76,6 +76,19 @@ class T(unittest.TestCase):
         self.assertEqual(db.execute('select count(*) from customers').fetchone()[0], 1)
         self.assertEqual(db.execute('select count(*) from movements').fetchone()[0], 2)
 
+    def test_bulk_delete_items(self):
+        m, f = load()
+        c = login(m)
+        for code in ('A1', 'A2', 'A3'):
+            c.post('/items', dict(code=code, name=code, unit='u'))
+        db = sqlite3.connect(f)
+        ids = dict((r[1], r[0]) for r in db.execute('select id,code from items'))
+        db.execute("insert into movements(day,kind,item_id,qty) values('2026-01-01','in',?,1)", (ids['A3'],))
+        db.commit()
+        self.assertEqual(c.post('/items/delete-selected', dict(ids=list(ids.values())), csrf=False).status_code, 400)
+        c.post('/items/delete-selected', dict(ids=[ids['A1'], ids['A3']]))
+        self.assertEqual([r[0] for r in db.execute('select code from items order by code')], ['A2', 'A3'])
+
     def test_import_78(self):
         m, f = load()
         c = login(m)
@@ -404,7 +417,7 @@ class Csrf(unittest.TestCase):
     def test_every_post_requires_token(self):
         m, f, c = T.flow(self)
         posts = ['/login', '/logout', '/batches', '/batches/1/edit', '/batches/1/delete', '/movements', '/movements/1/edit', '/movements/1/delete',
-                 '/customers', '/customers/1/edit', '/customers/1/delete', '/items', '/items/1/edit', '/items/1/delete', '/items/import', '/batches/import', '/opening-import',
+                 '/customers', '/customers/1/edit', '/customers/1/delete', '/items', '/items/1/edit', '/items/1/delete', '/items/delete-selected', '/items/import', '/batches/import', '/opening-import',
                  '/warehouses', '/stocktake', '/stocktake/1/delete', '/users', '/users/1']
         post_rules = {r.rule for r in m.app.url_map.iter_rules() if 'POST' in r.methods}
         self.assertEqual(len(post_rules), len(posts), post_rules)
