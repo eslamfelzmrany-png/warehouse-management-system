@@ -1,0 +1,7 @@
+{% extends 'base.html' %}{% block body %}<h3>تفريغ البيانات</h3>
+<div class="alert alert-danger">سيتم حذف كل الأصناف والأرصدة والحركات نهائيًا. العملاء والمخازن والمستخدمون وسجل التدقيق لا يتأثرون. تُحفظ نسخة احتياطية على الخادم قبل الحذف.</div>
+<table class="table table-bordered bg-white w-auto">{% for label,n in counts %}<tr><th>{{label}}</th><td>{{n}}</td></tr>{% endfor %}</table>
+<form method="post" class="card p-3 row g-2" style="max-width:420px"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<label>اكتب كلمة «{{word}}» للتأكيد<input class="form-control" name="confirm" autocomplete="off" required></label>
+<label>كلمة مرورك<input class="form-control" type="password" name="password" required></label>
+<button class="btn btn-danger">حذف الأصناف والأرصدة والحركات</button></form>{% endblock %}

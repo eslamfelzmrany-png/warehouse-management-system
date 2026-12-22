@@ -1,4 +1,4 @@
-import os, sqlite3, tempfile, unittest, importlib, sys, json, subprocess, socket, time, signal, re, multiprocessing
+import glob, os, sqlite3, tempfile, unittest, importlib, sys, json, subprocess, socket, time, signal, re, multiprocessing
 from unittest import mock
 from openpyxl import load_workbook
 from io import BytesIO
@@ -405,7 +405,7 @@ class Csrf(unittest.TestCase):
         m, f, c = T.flow(self)
         posts = ['/login', '/logout', '/batches', '/batches/1/edit', '/batches/1/delete', '/movements', '/movements/1/edit', '/movements/1/delete',
                  '/customers', '/customers/1/edit', '/customers/1/delete', '/items', '/items/1/edit', '/items/1/delete', '/items/import', '/batches/import', '/opening-import',
-                 '/warehouses', '/stocktake', '/stocktake/1/delete', '/users', '/users/1']
+                 '/warehouses', '/stocktake', '/stocktake/1/delete', '/users', '/users/1', '/reset']
         post_rules = {r.rule for r in m.app.url_map.iter_rules() if 'POST' in r.methods}
         self.assertEqual(len(post_rules), len(posts), post_rules)
         db = sqlite3.connect(f)
@@ -633,6 +633,33 @@ class Gunicorn(unittest.TestCase):
         r = subprocess.run([gun, '--bind', '127.0.0.1:0', '--workers', '2', '--chdir', ROOT, 'app:app'], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('SECRET_KEY', r.stdout + r.stderr)
+
+
+class ResetTests(unittest.TestCase):
+    def test_reset_clears_stock_data_only_after_confirmation(self):
+        m, f = load(legacy=True)
+        cl = Client(m.app)
+        cl.post('/login', {'username': 'admin', 'password': STRONG})
+        def q(t, db=f):
+            c = sqlite3.connect(db)
+            try:
+                return c.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]
+            finally:
+                c.close()
+        cl.post('/reset', {'confirm': 'تفريغ', 'password': 'wrong'})
+        cl.post('/reset', {'confirm': '', 'password': STRONG})
+        self.assertEqual(q('movements'), 2)
+        customers = q('customers')
+        cl.post('/reset', {'confirm': 'تفريغ', 'password': STRONG})
+        for t in ('items', 'batches', 'movements', 'stocktakes', 'opening_imports'):
+            self.assertEqual(q(t), 0, t)
+        self.assertEqual(q('customers'), customers)
+        self.assertEqual(q('users'), 1)
+        backup = glob.glob(f + '.backup-*')
+        self.assertEqual(len(backup), 1)
+        self.assertEqual(q('movements', backup[0]), 2)
+        self.assertEqual(cl.get('/reset').status_code, 200)
+        self.assertEqual(cl.get('/').status_code, 200)
 
 
 if __name__ == '__main__':
